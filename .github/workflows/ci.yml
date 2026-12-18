@@ -8,7 +8,7 @@ jobs:
       matrix:
         cxx: [g++, clang++]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Build with warnings as errors
         run: |
@@ -22,7 +22,7 @@ jobs:
   sanitizers:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
       - run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBIBBY_SANITIZE=ON
@@ -32,7 +32,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
       - run: cmake -B build -A x64 -DBIBBY_BUILD_SHARED=ON
       - run: cmake --build build --config Release
       - run: build/Release/bibby_tests.exe
