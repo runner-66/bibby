@@ -28,7 +28,8 @@ namespace bibby {
 // signal through the engine:
 //
 //   1. scan / scanCommit   the front end shows it the raw input, one half frame at a time. Hard
-//                          clipping (equal samples in a row at a high level) is marked there,
+//                          clipping (runs of equal samples near full scale that repeat at the
+//                          same level) is marked there,
 //                          because the vocoder frame is a mid/side mix and no longer shows it.
 //   2. beginFrame / addFrame   an analysed frame that contains clipping adds its synthesis window
 //                          to a weight buffer next to the engine's own, so the flag spreads the
@@ -108,7 +109,12 @@ class Limiter {
     Vec<unsigned char> rawMark;            // [rawFifo] part of a clipped run in the raw input
     Vec<unsigned char> curMark, prevMark;  // [halfFrame] the same for the half frames in flight
     Vec<int> run;                          // [channels] equal samples in a row at the end of the last half frame
+    Vec<unsigned char> confirmed;          // [channels] the run in progress repeats an earlier one
     Vec<float> last;                       // [channels] and their value
+    int64_t scanned = 0;                   // samples per channel scanned since the last reset
+    int64_t seenPos = -1;                  // where the latest run of equal samples began, -1 for none
+    float seenLevel = 0.f;                 // and its level
+    int64_t repeatWindow = 0;              // frames in which a second run confirms the first
     float level = 1.f;                     // plateau level of the latest clipped run
 
     // frames

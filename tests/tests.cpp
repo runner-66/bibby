@@ -221,25 +221,38 @@ static void testLimiter()
         for (int i = 0; i < total; i++) d = std::max(d, (double)std::fabs(on[0][i] - off[0][i]));
         CHECK(d == 0, "limiter: output under the ceiling differs from limiter off by %g", d);
     }
-    // 3. Hard clipped at 0.8 (both channels, same flat tops): clipping kept, nothing above it
+    // 3. Hard clipped at 0.95 (both channels, same flat tops): clipping kept, nothing above it
     {
         Input in = sine(2, 3.0, 110, 44100, 1.3);
         for (auto &ch : in.ch)
-            for (auto &x : ch) x = std::max(-0.8f, std::min(0.8f, x));
+            for (auto &x : ch) x = std::max(-0.95f, std::min(0.95f, x));
         Input in2 = in;
         auto on = render(in, 1 / st, 1.0, total, 512);
         auto off = render(in2, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 0.0);
         double pk = peakOf(on[0], a, b);
         double db = 20 * std::log10(rms(on[0], a, b) / rms(off[0], a, b));
-        CHECK(pk <= 0.8 + 1e-4, "limiter: clipped input comes out at %.4f, over its own 0.8", pk);
+        CHECK(pk <= 0.95 + 1e-4, "limiter: clipped input comes out at %.4f, over its own 0.95", pk);
         CHECK(db > -1.0, "limiter: clipped input lost %.2f dB", -db);
         std::printf("  limiter clipped sine: peak %.4f, level %+.2f dB against limiter off\n", pk, db);
+    }
+    // 3b. One run of equal samples in unclipped music is not clipping: nothing is flagged, so
+    // the stretched output equals the unlimited one (it stays under the ceiling)
+    {
+        Input in = sine(2, 3.0, 110, 44100, 0.8);
+        for (auto &ch : in.ch)
+            for (int i = 0; i < 3; i++) ch[44100 + i] = 0.7f;
+        Input in2 = in;
+        auto on = render(in, 1 / st, 1.0, total, 512);
+        auto off = render(in2, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 0.0);
+        double d = 0;
+        for (int i = 0; i < total; i++) d = std::max(d, (double)std::fabs(on[0][i] - off[0][i]));
+        CHECK(d == 0, "limiter: a lone run of equal samples changed the output by %g", d);
     }
     // 4. Hard clipped, no stretch: passed through untouched
     {
         Input in = sine(2, 2.0, 110, 44100, 1.3);
         for (auto &ch : in.ch)
-            for (auto &x : ch) x = std::max(-0.8f, std::min(0.8f, x));
+            for (auto &x : ch) x = std::max(-0.95f, std::min(0.95f, x));
         Input in2 = in;
         auto on = render(in, 1.0, 1.0, 2 * 44100, 512);
         auto off = render(in2, 1.0, 1.0, 2 * 44100, 512, 0, 44100, nullptr, 0.0);

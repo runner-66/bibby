@@ -121,7 +121,7 @@ BIBBY_API void bibby_set_crisp(bibby_source *s, double amount);
  * Output ceiling, linear (default 1.0, 0 = off). Stretching can push a loud master past full
  * scale. The limiter looks 20 ms ahead and brings those peaks down to the ceiling. It costs no
  * extra latency in the reported position, but the vocoder runs 20 ms further ahead of the output. Where the input itself was
- * hard clipped (three or more equal samples in a row at the peak) its clipping is kept: those
+ * hard clipped (repeated runs of three or more equal samples at 0.9 or above) its clipping is kept: those
  * regions are not limited and pass through a soft knee that starts 1 dB under the clip level and
  * never goes above it. With no stretch or pitch change input that is within the ceiling comes
  * out unchanged, clipped or not. A change from off to

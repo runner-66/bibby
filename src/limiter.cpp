@@ -25,7 +25,8 @@ namespace bibby {
 namespace {
 
 constexpr double kWindowSeconds = 0.010;  // w, in time
-constexpr float kMinPlateau = 0.5f;       // flat tops below this are not clipping
+constexpr double kRepeatSeconds = 0.1;    // a second run at the same level must follow within this
+constexpr float kMinPlateau = 0.9f;       // flat tops below this are not clipping
 constexpr float kFlatTolerance = 2e-5f;   // samples this close count as equal
 constexpr int kMinRun = 3;                // equal samples in a row that make a clipped run
 constexpr float kMaskShare = 0.5f;        // a sample is clipped if this much of its weight is
@@ -47,6 +48,7 @@ void Limiter::init(int nChannels, int nHalfFrame, int64_t rawFifo, int64_t outFi
     rawMask = rawFifo - 1;
     outMask = outFifo - 1;
     olaMask = olaSize - 1;
+    repeatWindow = std::max<int64_t>(1, std::lround(kRepeatSeconds * rate));
     half = std::max(1, static_cast<int>(std::lround(kWindowSeconds * rate)));
     queueMask = powerOfTwoAtLeast(2 * static_cast<int64_t>(half) + 2) - 1;
 
@@ -54,6 +56,7 @@ void Limiter::init(int nChannels, int nHalfFrame, int64_t rawFifo, int64_t outFi
     curMark.assign(static_cast<size_t>(halfFrame), 0);
     prevMark.assign(static_cast<size_t>(halfFrame), 0);
     run.assign(static_cast<size_t>(channels), 0);
+    confirmed.assign(static_cast<size_t>(channels), 0);
     last.assign(static_cast<size_t>(channels), 0.f);
     clipWeight.assign(static_cast<size_t>(olaSize), 0.f);
     for (auto *vec : {&wanted0, &mins, &gains}) vec->assign(static_cast<size_t>(outFifo), 1.f);
@@ -79,6 +82,9 @@ void Limiter::scanReset()
     std::fill(curMark.begin(), curMark.end(), 0);
     std::fill(prevMark.begin(), prevMark.end(), 0);
     std::fill(run.begin(), run.end(), 0);
+    std::fill(confirmed.begin(), confirmed.end(), 0);
+    scanned = 0;
+    seenPos = -1;
 }
 
 void Limiter::scan(const Vec2<float> &in)
@@ -87,20 +93,32 @@ void Limiter::scan(const Vec2<float> &in)
     for (int c = 0; c < channels; c++) {
         const float *x = in[static_cast<size_t>(c)].data();
         int n = run[static_cast<size_t>(c)];
+        bool isConfirmed = confirmed[static_cast<size_t>(c)] != 0;
         float prev = last[static_cast<size_t>(c)];
         for (int i = 0; i < halfFrame; i++) {
             const float a = std::fabs(x[i]);
             if (a < kMinPlateau) n = 0;
             else n = (n > 0 && std::fabs(x[i] - prev) <= kFlatTolerance) ? n + 1 : 1;
             prev = x[i];
-            if (n >= kMinRun) {
+            if (n == kMinRun) {
+                // One run of equal samples can happen in music. Clipping repeats at the same
+                // level, so a run counts once another one at its level came shortly before.
+                const int64_t pos = scanned + i;
+                isConfirmed =
+                    seenPos >= 0 && pos - seenPos <= repeatWindow && std::fabs(a - seenLevel) <= kFlatTolerance;
+                seenLevel = a;
+                seenPos = pos;
+            }
+            if (n >= kMinRun && isConfirmed) {
                 curMark[static_cast<size_t>(i)] = 1;
                 level = std::min(a, static_cast<float>(ceiling));
             }
         }
         run[static_cast<size_t>(c)] = n;
+        confirmed[static_cast<size_t>(c)] = isConfirmed ? 1 : 0;
         last[static_cast<size_t>(c)] = prev;
     }
+    scanned += halfFrame;
 }
 
 void Limiter::scanCommit(int64_t at, bool haveFrame)

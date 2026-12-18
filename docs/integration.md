@@ -59,12 +59,13 @@ every stem.
 Stretching moves the phases of a mix against each other, so a loud master with no headroom can
 come out several dB over full scale. Bibby limits that by default: a 20 ms lookahead brings
 peaks down to the ceiling and leaves everything under it alone. Where the input was hard clipped
-(three or more equal samples in a row at 0.5 or above) its clipping is kept, so a track that was
+its clipping is kept (see below for what counts), so a track that was
 clipped on purpose does not pump. Those regions pass through a soft knee that starts 1 dB under
 the clip level and never goes above it, which takes the plateau down by about 0.2 dB. With no
-stretch and no pitch change, input within the ceiling comes out unchanged, clipped or not. Flat
-tops of three or more equal samples at 0.5 or above count as clipping, so a synthetic
-square wave is treated like a clipped one. If the host has its own limiter, call
+stretch and no pitch change, input within the ceiling comes out unchanged, clipped or not. Clipping
+means runs of three or more equal samples at 0.9 or above, with a second run at the same level
+within 100 ms. One such run alone does not count, since music has them by chance. A synthetic
+square wave that stays at one level above 0.9 is treated like a clipped one. If the host has its own limiter, call
 `bibby_set_limiter(s, 0)` before the first `bibby_seek`. Pitch shift and varispeed can still
 overshoot the ceiling by a fraction of a dB, from the resampler.
 

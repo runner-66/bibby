@@ -236,14 +236,19 @@ lookahead: the vocoder runs that much further ahead of the output (`Limiter::loo
 
 Material that was clipped to begin with should stay clipped, not be pulled down by 2 to 5 dB. The
 front end looks for hard clipping in the raw left and right channels (three or more equal samples
-at 0.5 or above), since the vocoder frame is a mid/side mix with the low band taken out and no
+at 0.9 or above, repeated at the same level within 100 ms), since the vocoder frame is a mid/side mix with the low band taken out and no
 longer has flat tops. A frame that contains clipping adds its window weight to the limiter's `clipWeight`, next to
 `olaW`, so the flag is smeared by the same overlap-add as the audio. A FIFO sample is "clipped" if
 at least half its weight came from such frames, which spreads the clipping about 45 ms either side.
 Those samples are not limited. They pass through a soft knee that starts 1 dB under the clip level
 and is flat at the clip level, so the vocoder's overshoot around a clipped passage goes back to a
 flat top. With no stretch and no pitch change nothing is flagged, so input within the ceiling passes
-unchanged. A square wave or a rectangular pulse looks the same as clipping and gets the same treatment.
+unchanged. A square wave or a rectangular pulse that repeats at one level above 0.9 looks the same as clipping and gets the same treatment.
+
+One run of equal samples is not enough. Real music has them by chance (a loud unclipped track had
+five, at levels from 0.6 to 0.8), and a flagged frame is limited to its plateau level, which is a
+flat top at that level for 100 ms. Clipping repeats, so a run counts only when another one at the
+same level came within 100 ms, and the plateau has to be near full scale.
 
 ## Cost
 
