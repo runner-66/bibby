@@ -32,12 +32,12 @@
 namespace bibby {
 
 struct Arena {
-    char *base = nullptr;     // carving mode: the block
+    char *base = nullptr;  // carving mode: the block
     size_t cap = 0, used = 0;
     char *scratch = nullptr;  // counting mode: every buffer aliases this, nothing is stored in it
     size_t scratchCap = 0;
     bool counting = false;
-    bool failed = false;      // a buffer did not fit
+    bool failed = false;  // a buffer did not fit
 
     // aliasBytes: in counting mode, how much of the buffer is ever touched (all rows of a Vec2 share one)
     void *take(size_t bytes, size_t aliasBytes)
@@ -62,31 +62,36 @@ inline thread_local Arena *g_arena = nullptr;
 struct ArenaScope {
     Arena *prev;
     explicit ArenaScope(Arena *a) : prev(g_arena) { g_arena = a; }
+    ArenaScope(const ArenaScope &) = delete;
+    ArenaScope &operator=(const ArenaScope &) = delete;
+    ArenaScope(ArenaScope &&) = delete;
+    ArenaScope &operator=(ArenaScope &&) = delete;
     ~ArenaScope() { g_arena = prev; }
 };
 
 // A fixed size buffer. assign() sizes it once, in init.
-template <class T>
-class Vec {
-public:
+template <class T> class Vec {
+  public:
     Vec() = default;
     Vec(const Vec &) = delete;
     Vec &operator=(const Vec &) = delete;
+    Vec(Vec &&) = delete;
+    Vec &operator=(Vec &&) = delete;
     ~Vec()
     {
-        if (heap_) std::free(p_);
+        if (heap_) std::free(static_cast<void *>(p_));
     }
     void assign(size_t n, T v = T(), size_t aliased = (size_t)-1)
     {
         if (!p_ || n > n_) {
-            if (heap_) std::free(p_);
+            if (heap_) std::free(static_cast<void *>(p_));
             take(n, std::min(n, aliased));
         }
         n_ = n;
         if (!g_arena || !g_arena->counting) std::fill(p_, p_ + n, v);
     }
     void resize(size_t n) { assign(n); }
-    void swap(Vec &o)
+    void swap(Vec &o) noexcept
     {
         std::swap(p_, o.p_);
         std::swap(n_, o.n_);
@@ -102,7 +107,7 @@ public:
     T &operator[](size_t i) { return p_[i]; }
     const T &operator[](size_t i) const { return p_[i]; }
 
-private:
+  private:
     void take(size_t n, size_t aliased)
     {
         if (g_arena) {
@@ -119,8 +124,7 @@ private:
     bool heap_ = false;
 };
 
-template <class T>
-struct Row {
+template <class T> struct Row {
     T *p;
     size_t n;
     T *data() const { return p; }
@@ -131,9 +135,8 @@ struct Row {
 };
 
 // rows x cols buffers, each row contiguous
-template <class T>
-class Vec2 {
-public:
+template <class T> class Vec2 {
+  public:
     void assign(size_t rows, size_t cols, T v = T())
     {
         // Counting mode: all rows alias the first one, so the scratch only has to hold one row
@@ -145,7 +148,7 @@ public:
     Row<T> operator[](size_t r) { return Row<T>{buf_.data() + r * stride_, cols_}; }
     Row<const T> operator[](size_t r) const { return Row<const T>{buf_.data() + r * stride_, cols_}; }
     size_t size() const { return rows_; }
-    void swap(Vec2 &o)
+    void swap(Vec2 &o) noexcept
     {
         buf_.swap(o.buf_);
         std::swap(rows_, o.rows_);
@@ -153,7 +156,7 @@ public:
         std::swap(stride_, o.stride_);
     }
 
-private:
+  private:
     Vec<T> buf_;
     size_t rows_ = 0, cols_ = 0, stride_ = 0;
 };

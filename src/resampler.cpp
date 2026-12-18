@@ -43,13 +43,13 @@ void Source::captureTail(int fade)
     for (; n < need; n++) {
         int64_t idx = start + n;
         if (idx < emitted) {
-            for (int c = 0; c < C; c++) tail2[c][n] = fifo[c][idx & fifoMask];
+            const float g = lim.gain(idx);
+            for (int c = 0; c < C; c++) tail2[c][n] = fifo[c][idx & fifoMask] * g;
         } else if (idx < emitted + N && olaW[idx & olaMask] >= minW) {
             float norm = 1.0f / olaW[idx & olaMask];
             const float hbNorm = 1.0f / std::max(hbW[idx & olaMask], kMinWeight);
             for (int c = 0; c < C; c++)
-                chTmp[c] = ola[c][idx & olaMask] * norm + hbOla[c][idx & olaMask] * hbNorm +
-                           lowSampleAny(c, idx);
+                chTmp[c] = ola[c][idx & olaMask] * norm + hbOla[c][idx & olaMask] * hbNorm + lowSampleAny(c, idx);
             inverseTransform(chTmp.data());
             for (int c = 0; c < C; c++) tail2[c][n] = chTmp[c];
         } else {
@@ -99,7 +99,7 @@ void Source::render(float **out, int off, int m)
             const float *h = sinc->h + p * kTaps, *d = sinc->d + p * kTaps;
             const int64_t i0 = (xi - (kTaps / 2 - 1)) & fifoMask;
             const bool wraps = i0 + kTaps > fifoMask + 1;
-            float t0[kTaps], t1[kTaps], o1;
+            float t0[kTaps], t1[kTaps], o1 = 0.f;
             auto src = [&](int c, float *t) -> const float * {
                 const float *x = fifo[c].data();
                 if (!wraps) return x + i0;
@@ -111,6 +111,16 @@ void Source::render(float **out, int off, int m)
                 sincPair(h, d, f, x0, x1, out[c][off + i], o1);
                 if (c + 1 < C) out[c + 1][off + i] = o1;
             }
+        }
+        if (lim.on()) {
+            // limiter gain at the read position, and the soft knee on clipped material
+            const float g = lim.gainAt(xi, frac);
+            const bool knee = lim.clippedAt(xi);
+            if (g != 1.f || knee)
+                for (int c = 0; c < C; c++) {
+                    const float y = out[c][off + i] * g;
+                    out[c][off + i] = knee ? lim.knee(y) : y;
+                }
         }
         resPos += q;
         if (q == 1.0 && frac != 0.0) {

@@ -26,13 +26,12 @@
 
 namespace bibby {
 
-
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kMaxFactor = 256.0;
 constexpr double kMaxQ = 8.0;
-constexpr double kMaxSpeed = 1e4;      // largest |time_ratio| accepted
-constexpr double kMaxPos = 1e15;       // largest |position| accepted, well inside double precision
-constexpr int kChunk = 256;            // output frames per inner render step
+constexpr double kMaxSpeed = 1e4;  // largest |time_ratio| accepted
+constexpr double kMaxPos = 1e15;   // largest |position| accepted, well inside double precision
+constexpr int kChunk = 256;        // output frames per inner render step
 constexpr float kInf = 1e30f;
 // Floor for the overlap-add weight. Normal operation never gets near it, it only matters
 // at the very start of a stream and keeps the division safe.
@@ -57,12 +56,20 @@ inline double wrapPhase(double x) { return x - kTwoPi * floorI(x * kInvTwoPi + 0
 inline void sinCos(double th, double &s, double &c)
 {
     const double x = wrapPhase(th), t = x * x;
-    s = x * (0.99999999596999967 + t * (-0.16666665043983611 + t * (0.0083333145152420032 +
-        t * (-0.00019840311268423498 + t * (2.7532295264489325e-06 + t * (-2.4701639129987019e-08 +
-        t * 1.3533374421115241e-10))))));
-    c = 1.000000000835666 + t * (-0.49999999978282345 + t * (0.041666666477287249 +
-        t * (-0.0013888888763921789 + t * (2.4801580786533052e-05 + t * (-2.7556884359374988e-07 +
-        t * (2.0866899553759199e-09 + t * (-1.1361349361305173e-11 + t * 4.1522341120980855e-14)))))));
+    s = x *
+        (0.99999999596999967 +
+         t * (-0.16666665043983611 +
+              t * (0.0083333145152420032 +
+                   t * (-0.00019840311268423498 +
+                        t * (2.7532295264489325e-06 + t * (-2.4701639129987019e-08 + t * 1.3533374421115241e-10))))));
+    c = 1.000000000835666 +
+        t * (-0.49999999978282345 +
+             t * (0.041666666477287249 +
+                  t * (-0.0013888888763921789 +
+                       t * (2.4801580786533052e-05 +
+                            t * (-2.7556884359374988e-07 +
+                                 t * (2.0866899553759199e-09 +
+                                      t * (-1.1361349361305173e-11 + t * 4.1522341120980855e-14)))))));
 }
 
 // atan2(y, x), error under 1e-7
@@ -71,9 +78,14 @@ inline float atan2F(float y, float x)
     const float ax = std::fabs(x), ay = std::fabs(y);
     const float mx = std::max(ax, ay), mn = std::min(ax, ay);
     const float a = mn / std::max(mx, 1e-37f), t = a * a;
-    float r = a * (0.99999989999406635f + t * (-0.33332674467068713f + t * (0.19987155360554223f +
-              t * (-0.14170082701091929f + t * (0.10531722142761907f + t * (-0.073028571525701635f +
-              t * (0.04057691209383564f + t * (-0.014891471622623491f + t * 0.0025802113163678544f))))))));
+    float r = a * (0.99999989999406635f +
+                   t * (-0.33332674467068713f +
+                        t * (0.19987155360554223f +
+                             t * (-0.14170082701091929f +
+                                  t * (0.10531722142761907f +
+                                       t * (-0.073028571525701635f +
+                                            t * (0.04057691209383564f +
+                                                 t * (-0.014891471622623491f + t * 0.0025802113163678544f))))))));
     r = ay > ax ? 1.5707963267948966f - r : r;
     r = x < 0.f ? 3.1415926535897932f - r : r;
     return std::copysign(r, y);
@@ -81,7 +93,7 @@ inline float atan2F(float y, float x)
 
 // Polar form of n bins, and how far each phase moved from expect * k since prev (wrapped)
 inline void polar(int n, const float *__restrict xr, const float *__restrict xi, const float *__restrict prev,
-           double expect, float *__restrict mag, float *__restrict ph, float *__restrict dev)
+                  double expect, float *__restrict mag, float *__restrict ph, float *__restrict dev)
 {
     for (int k = 0; k < n; k++) {
         mag[k] = std::sqrt(xr[k] * xr[k] + xi[k] * xi[k]);
@@ -141,8 +153,7 @@ struct SincTable {
         double sum = 0;
         for (int j = 0; j < kTaps; j++) {
             const double x = (j - (kTaps / 2 - 1)) - frac, u = x / (kTaps / 2.0), a = kPi * cut * x;
-            out[j] = std::fabs(u) >= 1 ? 0.0
-                                       : (a == 0 ? 1.0 : std::sin(a) / a) * besselI0(beta * std::sqrt(1 - u * u));
+            out[j] = std::fabs(u) >= 1 ? 0.0 : (a == 0 ? 1.0 : std::sin(a) / a) * besselI0(beta * std::sqrt(1 - u * u));
             sum += out[j];
         }
         for (int j = 0; j < kTaps; j++) out[j] /= sum;
@@ -183,8 +194,8 @@ inline float dotN(const float *a, const float *b, int n)
 inline float dotTaps(const float *a, const float *b) { return dotN(a, b, kTaps); }
 
 // dotN of a with x0 and with x1 in one loop, with the same result as two calls
-inline void dotPair(const float *__restrict a, const float *__restrict x0, const float *__restrict x1, int n,
-                    float &o0, float &o1)
+inline void dotPair(const float *__restrict a, const float *__restrict x0, const float *__restrict x1, int n, float &o0,
+                    float &o1)
 {
     float s0[8] = {}, s1[8] = {};
     int j = 0;
@@ -218,6 +229,5 @@ inline void sincPair(const float *__restrict h, const float *__restrict d, float
 }
 
 inline int64_t floorDiv(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
-
 
 }  // namespace bibby

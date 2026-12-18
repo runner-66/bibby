@@ -22,6 +22,7 @@
 //   engine.cpp   configuration, geometry and windows, analysis and synthesis units, scheduler
 //   frontend.cpp formant warp and the high-passed copy, ahead of the engine
 //   grains.cpp   crisp highs
+//   limiter.h/cpp  the output ceiling and the clipping kept from the input (its own class)
 //   lowband.cpp  the low band's vocoder and the kick lock
 //   resampler.cpp sinc resampler and the crossfade tail
 //   api.cpp      the C API
@@ -58,6 +59,7 @@
 #include "arena.h"
 #include "dsp.h"
 #include "fft.h"
+#include "limiter.h"
 
 #ifdef BIBBY_TRACE
 #include <cstdio>
@@ -80,13 +82,14 @@ struct Source {
     static constexpr int kRefN = 4096;
     static constexpr int kRefTop = kRefN / 2;       // the reference Nyquist bin, 22.05 or 24 kHz
     static constexpr double kGrainFromHz = 1500.0;  // grains start here at full crisp, up to 2x stretch
-    static constexpr double kLifter44k = 128.0;     // front end: cepstral lifter length at 44.1 kHz, scaled with the rate
-    static constexpr double kLowCut = 0.236;        // low band lowpass, fraction of the low rate (1.3 kHz)
-    static constexpr double kLowBeta = 7.31;        // its Kaiser beta, 75 dB
-    static constexpr double kLowMirror = 0.145;     // onset decisions from the main path above this, fraction of lM (800 Hz)
-    static constexpr double kLowFollow = 0.29;      // main bins below this * lM / 2 take the low path's phase (1.6 kHz)
-    static constexpr double kKickBelowHz = 120.0;   // a kick has most of its onset energy below this
-    static constexpr double kDenseHz = 100.0;       // low band: harmonics closer than this keep the long window
+    static constexpr double kLifter44k = 128.0;  // front end: cepstral lifter length at 44.1 kHz, scaled with the rate
+    static constexpr double kLowCut = 0.236;     // low band lowpass, fraction of the low rate (1.3 kHz)
+    static constexpr double kLowBeta = 7.31;     // its Kaiser beta, 75 dB
+    static constexpr double kLowMirror =
+        0.145;  // onset decisions from the main path above this, fraction of lM (800 Hz)
+    static constexpr double kLowFollow = 0.29;     // main bins below this * lM / 2 take the low path's phase (1.6 kHz)
+    static constexpr double kKickBelowHz = 120.0;  // a kick has most of its onset energy below this
+    static constexpr double kDenseHz = 100.0;      // low band: harmonics closer than this keep the long window
     // ---- configuration ----
     bibby_fill_fn fill = nullptr;
     void *user = nullptr;
@@ -98,27 +101,27 @@ struct Source {
 
     // ---- parameters ----
     double timeRatio = 1, pitch = 1;
-    double v = 1;      // input samples per output sample, magnitude
-    double q = 1;      // vocoder samples per output sample
-    int dir = 1;       // +1 forward, -1 reverse
+    double v = 1;  // input samples per output sample, magnitude
+    double q = 1;  // vocoder samples per output sample
+    int dir = 1;   // +1 forward, -1 reverse
     bool freeze = false;
 
     // ---- stream state ----
     bool primed = false;
     bool resyncPending = false;
-    double E = 0;              // expected input position (signed coordinate)
-    double eBase = 0;          // E = eBase + dir * v * (oNow - oBase) while v is unchanged
+    double E = 0;      // expected input position (signed coordinate)
+    double eBase = 0;  // E = eBase + dir * v * (oNow - oBase) while v is unchanged
     int64_t oBase = 0;
-    int64_t oNow = 0;          // output frames since seek
-    int64_t readPos = 0;       // next input sample to pull
-    int64_t frameCount = 0;    // analysis frames since (re)prime
-    double aCur = 0;           // input position of the current (virtual) frame centre
-    int64_t sCur = 0;          // vocoder index of the current frame centre
-    double hsAcc = 0;          // fractional synthesis hop accumulator
-    int64_t emitted = 0;       // vocoder samples moved from OLA to FIFO
-    double resPos = 0;         // resampler read position, vocoder index
+    int64_t oNow = 0;        // output frames since seek
+    int64_t readPos = 0;     // next input sample to pull
+    int64_t frameCount = 0;  // analysis frames since (re)prime
+    double aCur = 0;         // input position of the current (virtual) frame centre
+    int64_t sCur = 0;        // vocoder index of the current frame centre
+    double hsAcc = 0;        // fractional synthesis hop accumulator
+    int64_t emitted = 0;     // vocoder samples moved from OLA to FIFO
+    double resPos = 0;       // resampler read position, vocoder index
     double credit = 0;
-    int resyncsThisCall = 0;         // scheduler credit, in units
+    int resyncsThisCall = 0;  // scheduler credit, in units
 
     // geometry
     int Ha = 0, passes = 1, pass = 0;
@@ -145,24 +148,24 @@ struct Source {
     // or on. All four are built in init, so a change of shape on the audio thread only switches
     // views. wa, ws, prod and cumWa (main path) and lWa .. lWpT (low path) view the current set.
     struct WinSet {
-        Vec<float> wa, ws, prod, cumWa;   // [N], [N], [N], [H2 + 1]
+        Vec<float> wa, ws, prod, cumWa;  // [N], [N], [N], [H2 + 1]
         double sumProd = 1, winSum2 = 1;
-        Vec<float> lWa, lWa2;             // [lM]
-        Vec<float> lWsT, lWsLT, lWpT;     // [lD][2*lS+1]
+        Vec<float> lWa, lWa2;          // [lM]
+        Vec<float> lWsT, lWsLT, lWpT;  // [lD][2*lS+1]
     };
-    WinSet winSets[2][2];                 // [power - 3][compression]
+    WinSet winSets[2][2];  // [power - 3][compression]
     Row<const float> wa{}, ws{}, prod{}, cumWa{};
-    Vec2<float> frame;   // [C][N] sliding analysis input (transformed)
-    Vec2<float> Xr, Xi;  // [C][NB] spectra
-    Vec2<float> held;    // [C][NB] magnitude a state 1 bin plays (last state 0 or 3 |X|)
-    Vec<float> Rr, Ri;               // ramp spectrum (channel 0)
-    Vec<float> tmp, tmp2;            // [N]
+    Vec2<float> frame;     // [C][N] sliding analysis input (transformed)
+    Vec2<float> Xr, Xi;    // [C][NB] spectra
+    Vec2<float> held;      // [C][NB] magnitude a state 1 bin plays (last state 0 or 3 |X|)
+    Vec<float> Rr, Ri;     // ramp spectrum (channel 0)
+    Vec<float> tmp, tmp2;  // [N]
     Vec<float> mag, ph, phPrev, fbin, omega, phs;
-    Vec<float> rotc, rots;           // per-bin rotation (with gain)
-    Vec<double> rotTh;               // per-bin rotation angle, before rotate()
-    Vec<float> rotG, rotBase;        // its gain, and the phase it adds to
-    Vec<float> peakTheta;            // per-peak phase rotation (indexed by peak number)
-    Vec2<float> hist;    // magnitude history ring (channel 0)
+    Vec<float> rotc, rots;     // per-bin rotation (with gain)
+    Vec<double> rotTh;         // per-bin rotation angle, before rotate()
+    Vec<float> rotG, rotBase;  // its gain, and the phase it adds to
+    Vec<float> peakTheta;      // per-peak phase rotation (indexed by peak number)
+    Vec2<float> hist;          // magnitude history ring (channel 0)
     int histCap = 0, histHead = 0, histCount = 0;
     Vec<uint8_t> state, prevState;
     Vec<int> peaks, region;
@@ -172,135 +175,138 @@ struct Source {
     // ---- front end: short-FFT stage ahead of the engine ----
     // Corrects the formants and makes the high-passed copy for the grain path. With the formant
     // factor at 1 and the grain path off it only passes the input through.
-    double formantF = 1.0;            // formant argument, the envelope moves by 1/f
+    double formantF = 1.0;  // formant argument, the envelope moves by 1/f
     int feM = 0, feH = 0, feK = 0;
     RealFFT feFft;
     Vec<float> feWin, feLift;
-    int feLiftK = 0;                  // the lifter length feLift holds now
-    Vec<int> fePk;                    // scratch: spacings of the strong peaks of a frame
+    int feLiftK = 0;  // the lifter length feLift holds now
+    Vec<int> fePk;    // scratch: spacings of the strong peaks of a frame
     Vec2<float> feBuf, feAcc, feFifo, feIn;
     Vec<float> feT, feT2, feXr, feXi, feA, feS, feEnv, feCr, feCi, feU;
     int64_t feMask = 0, feWr = 0, feRd = 0, fePos = 0;
     int feFrames = 0;
     bool feValid = false;
     int64_t feIter = 0, feEnvCalls = 0;
-    int64_t feOrigin = 0;            // input position of front-end sample 0
+    int64_t feOrigin = 0;  // input position of front-end sample 0
 
     // ---- grain path for the highs ----
     // All positions below are either front-end sample numbers (input time line) or vocoder
     // indices (output time line).
-    static constexpr int kMarks = 1024;       // ring of grain marks, spans far more than the FIFO
-    static constexpr int kFade = 4096;        // steps of the sin^3 fade table
-    double crisp = 0;                         // host amount, 0 = off, 1 = the full crossover
-    bool bandOn = false;                      // the current frame takes highs from the grains
-    bool bandWas = false;                     // the previous frame did
-    bool hpOn = false;                        // the high-passed copy is being made
-    int64_t hpFrom = 0;                       // first valid sample of the high-passed copy
-    int hpCut = 0, hpRamp = 0;                // high-pass edge, bins of the short FFT
-    int bandBin = 0;                          // crossover in use, bins of the vocoder FFT
-    int bandBinRatio = 0;                     // the crossover the tempo asks for
-    int gL = 0;                               // mark analysis length, N/8
-    double gLag = 0;                          // lag found for the last mark, to a fraction of a sample
-    int64_t mCount = 0;                       // marks placed since the last restart
-    Vec<double> marks;                // front-end sample positions, fractional
-    Vec2<float> hpAcc, hpFifo;   // hpFifo is channel-transformed
-    Vec<float> hpMono;                // plain channel sum, what the marks are placed on
+    static constexpr int kMarks = 1024;  // ring of grain marks, spans far more than the FIFO
+    static constexpr int kFade = 4096;   // steps of the sin^3 fade table
+    double crisp = 0;                    // host amount, 0 = off, 1 = the full crossover
+    bool bandOn = false;                 // the current frame takes highs from the grains
+    bool bandWas = false;                // the previous frame did
+    bool hpOn = false;                   // the high-passed copy is being made
+    int64_t hpFrom = 0;                  // first valid sample of the high-passed copy
+    int hpCut = 0, hpRamp = 0;           // high-pass edge, bins of the short FFT
+    int bandBin = 0;                     // crossover in use, bins of the vocoder FFT
+    int bandBinRatio = 0;                // the crossover the tempo asks for
+    int gL = 0;                          // mark analysis length, N/8
+    double gLag = 0;                     // lag found for the last mark, to a fraction of a sample
+    int64_t mCount = 0;                  // marks placed since the last restart
+    Vec<double> marks;                   // front-end sample positions, fractional
+    Vec2<float> hpAcc, hpFifo;           // hpFifo is channel-transformed
+    Vec<float> hpMono;                   // plain channel sum, what the marks are placed on
     RealFFT gFft;
     Vec<float> gA, gB, gAr, gAi, gBr, gBi, gFade;
-    Vec2<float> gOut;     // [C][2N] stretched highs on the vocoder time line
-    double gW = 0;                            // vocoder position of the next grain's mark, fractional
-    double gFadeIn = 0;                       // its fade-in length
+    Vec2<float> gOut;    // [C][2N] stretched highs on the vocoder time line
+    double gW = 0;       // vocoder position of the next grain's mark, fractional
+    double gFadeIn = 0;  // its fade-in length
     // G2: how far the read point is jittered between the marks either side of it. 0 always
     // takes the nearer mark, which repeats in a fixed pattern you can hear as a buzz on noise.
     static constexpr double gJit = 0.5;
     uint32_t gRng = 1;
-    Vec2<float> hbOla;    // [C][2N] grain band after masking
-    Vec<float> hbW;                   // [2N] accumulated taper, for normalization
-    Vec<float> bandWin[2];            // [N] sine taper over 2P samples, for two recent P
+    Vec2<float> hbOla;      // [C][2N] grain band after masking
+    Vec<float> hbW;         // [2N] accumulated taper, for normalization
+    Vec<float> bandWin[2];  // [N] sine taper over 2P samples, for two recent P
     int bandWinP[2] = {0, 0};
     int bandWinNext = 0;
-    Vec<double> rCen;                 // energy centroid per transient region
-    Vec<uint8_t> hbMask;              // per bin: 1 takes the grains
+    Vec<double> rCen;     // energy centroid per transient region
+    Vec<uint8_t> hbMask;  // per bin: 1 takes the grains
 
     // ---- low band: the bass on a frame twice as long  ----
     // The input is split in the time domain: x = low + (x - low), low = I(Dec(x)). The main
     // vocoder takes x - low, this path takes Dec(x) at 1/lD of the rate with a frame of 2N input
     // samples, and the output adds I(this path's output) back. Both paths share the frame centres
     // and hops, so they stay together, and at 1.0x both return their input, so the sum is exact.
-    static constexpr int kDecRing = 4096;     // decimated input, low-rate samples
-    static constexpr int kLowRing = 2048;     // low-rate output
+    static constexpr int kDecRing = 4096;       // decimated input, low-rate samples
+    static constexpr int kLowRing = 2048;       // low-rate output
     static constexpr int kMaxLT = 20 * 64 + 1;  // the largest filter: N / 512 = 64 at 384 kHz
-    int lD = 1, lT = 1, lHalf = 0, lP = 8;    // decimation, filter taps, (taps-1)/2, polyphase taps
-    int lDSh = 0;                             // log2(lD): N is a power of two, so lD is too
-    int lM = 0, lNB = 0, lS = 0;              // FFT size, bins, synthesis half length (low-rate samples)
-    Vec<float> lH;                    // [lT] lowpass prototype, unit gain at DC
-    Vec<float> lG;                    // [lD][lP] polyphase interpolation taps, reversed
-    Vec2<float> lDec;     // [C][kDecRing] Dec(x), untransformed channels
-    int64_t lDecNext = 0;                     // next low-rate input sample to compute
+    int lD = 1, lT = 1, lHalf = 0, lP = 8;      // decimation, filter taps, (taps-1)/2, polyphase taps
+    int lDSh = 0;                               // log2(lD): N is a power of two, so lD is too
+    int lM = 0, lNB = 0, lS = 0;                // FFT size, bins, synthesis half length (low-rate samples)
+    Vec<float> lH;                              // [lT] lowpass prototype, unit gain at DC
+    Vec<float> lG;                              // [lD][lP] polyphase interpolation taps, reversed
+    Vec2<float> lDec;                           // [C][kDecRing] Dec(x), untransformed channels
+    int64_t lDecNext = 0;                       // next low-rate input sample to compute
     RealFFT lFft;
-    Row<const float> lWa{};           // [lM] analysis window
+    Row<const float> lWa{};  // [lM] analysis window
     Vec2<float> lFrame, lXr, lXi;
     Vec<float> lMag, lPh, lPhPrev, lOmega, lPhs, lRotc, lRots, lPeakTh, lOut;
     Vec<float> lYr, lYi;
-    Vec<float> lTh;                   // [lNB] this path's own rotation per bin
+    Vec<float> lTh;  // [lNB] this path's own rotation per bin
     // onset decisions below lMirror, the main path's rules on this path's frames
-    Vec<float> mTh;                   // [NB] the main path's rotation, for the low path above lMirror
+    Vec<float> mTh;  // [NB] the main path's rotation, for the low path above lMirror
     // Short window: bins whose harmonics are far apart (a voice) are analysed with a window as
     // short as the main path's. Only dense harmonics (a bass note's overtones) keep the long one.
     // Both parts are synthesised so that analysis times synthesis window is the same shape, the
     // short window's, so one normalisation serves both and a bin can change part at any frame.
-    Vec<uint8_t> lSparse;             // [lNB] this frame, bin j takes the short window
+    Vec<uint8_t> lSparse;  // [lNB] this frame, bin j takes the short window
     bool lAnySparse = false;
-    Row<const float> lWa2{}, lWsLT{}; // short analysis window, and the long part's synthesis table
-    Vec2<float> lFrame2, lXr2, lXi2;  // short frame and spectrum
-    Vec2<float> lXmr, lXmi;           // per bin the chosen spectrum
+    Row<const float> lWa2{}, lWsLT{};  // short analysis window, and the long part's synthesis table
+    Vec2<float> lFrame2, lXr2, lXi2;   // short frame and spectrum
+    Vec2<float> lXmr, lXmi;            // per bin the chosen spectrum
     Vec<float> lYr2, lYi2;
     Row<const float> lWsT{}, lWpT{};  // [lD][2*lS+1] synthesis window and analysis * synthesis, per output fraction
     // Kick lock: around a low-band onset the bins that carry it (K2: they rise 6 dB) read the
     // input time-locked to the onset, so the attack plays exactly as recorded, with nothing
     // muted and nothing smeared ahead of it. Afterwards they glide back to the frame's position.
     static constexpr int kBlk = 16, kHistB = 12, kQ = 4;
-    static constexpr double kLockS = 0.03;    // seconds held time-locked after the onset
-    static constexpr double kGlide = 0.6;     // then the way back, in analysis hops per frame
-    static constexpr double kThr = 1.5;       // onset: block energy over the recent maximum. 2 missed 808 notes starting over the last one
-    static constexpr float kGate = 2.f;       // K2: bins locked when they rise this much (6 dB)
-    int kPhase = 0;                           // 0 off, 1 locked to the onset, 2 gliding back
-    double kO = 0, kOO = 0;                   // onset (front-end sample) and where it plays (vocoder index)
-    double kDelta = 0, kDeltaPrev = 0;        // the locked bins read this far from the frame centre
-    double kQueue[kQ] = {};                   // onsets found, not locked yet (front-end samples)
-    int kQn = 0, kChk = 0;                    // queued, and how many of them passed kickMask
-    int64_t kScan = 0;                        // next low-rate block to look at
+    static constexpr double kLockS = 0.03;  // seconds held time-locked after the onset
+    static constexpr double kGlide = 0.6;   // then the way back, in analysis hops per frame
+    static constexpr double kThr =
+        1.5;  // onset: block energy over the recent maximum. 2 missed 808 notes starting over the last one
+    static constexpr float kGate = 2.f;  // K2: bins locked when they rise this much (6 dB)
+    int kPhase = 0;                      // 0 off, 1 locked to the onset, 2 gliding back
+    double kO = 0, kOO = 0;              // onset (front-end sample) and where it plays (vocoder index)
+    double kDelta = 0, kDeltaPrev = 0;   // the locked bins read this far from the frame centre
+    double kQueue[kQ] = {};              // onsets found, not locked yet (front-end samples)
+    int kQn = 0, kChk = 0;               // queued, and how many of them passed kickMask
+    int64_t kScan = 0;                   // next low-rate block to look at
     double kLast = -1e18, kPeakE = 0;
     float kE[kHistB] = {};
     int kEi = 0;
     Vec<uint8_t> kMask;
-    Vec2<float> lHeld;        // [C][lNB] state 1 magnitude, as held (main path)
-    Vec<uint8_t> lHoldMode;   // per low bin: 0 leave, 1 play held, 2 refresh held
+    Vec2<float> lHeld;       // [C][lNB] state 1 magnitude, as held (main path)
+    Vec<uint8_t> lHoldMode;  // per low bin: 0 leave, 1 play held, 2 refresh held
     Vec2<float> kXr, kXi;
     Vec<float> kPh, kPhPrev, kOmega, kB, kA;
-    int lMirror = 0;                          // bins of this path from here take the main path's onset decisions
-    int lFollow = 0;                          // main bins below this take this path's rotation
+    int lMirror = 0;  // bins of this path from here take the main path's onset decisions
+    int lFollow = 0;  // main bins below this take this path's rotation
     Vec<int> lPeaks, lRegion;
     int lNPeaks = 0;
-    Vec2<float> lOla, lFin;   // [C][kLowRing] pending and finished low-rate output
+    Vec2<float> lOla, lFin;  // [C][kLowRing] pending and finished low-rate output
     Vec<float> lOlaW;
-    int64_t lFinNext = 0;                     // low-rate output positions below this are finished
+    int64_t lFinNext = 0;  // low-rate output positions below this are finished
 
-    int onsetD = 0;                  // onset position of the frame, samples from the centre
+    int onsetD = 0;  // onset position of the frame, samples from the centre
     Vec<int> fIdx, cand, rid, peakRid;
     Vec<int> nearPeak;  // [N/2] index of the peak nearest to each bin
     double winSum2 = 1;
-    int cutBin = 0;                  // bins above this are dropped before pitch-up
+    int cutBin = 0;  // bins above this are dropped before pitch-up
 
-    Vec<float> yBufR, yBufI, tOut;   // synthesis spectrum and IFFT output
-    Vec2<float> ola;     // [C][2N]
-    Vec<float> olaW;                 // [2N] accumulated window product, for normalization
+    Vec<float> yBufR, yBufI, tOut;  // synthesis spectrum and IFFT output
+    Vec2<float> ola;                // [C][2N]
+    Vec<float> olaW;                // [2N] accumulated window product, for normalization
     int olaMask = 0;
-    Vec2<float> fifo;    // [C][F]
+
+    Limiter lim;       // output ceiling that keeps the input's own clipping (limiter.h)
+    Vec2<float> fifo;  // [C][F]
     int64_t fifoMask = 0;
-    Vec2<float> pullBuf; // [C][N]
+    Vec2<float> pullBuf;  // [C][N]
     Vec<float *> pullPtr;
-    Vec<float> chTmp;                // [C]
+    Vec<float> chTmp;  // [C]
 
     // resampler
     static constexpr int resHalf = kTaps / 2;  // samples read ahead of the play position
@@ -317,8 +323,7 @@ struct Source {
     int64_t pulls = 0, resyncs = 0, stalls = 0;
 
     // ===================================================================================
-    bool init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF,
-              int dTol, int xf);
+    bool init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF, int dTol, int xf);
 
     // ===================================================================================
     void setRatios(double tr, double p, double formant = 1.0);
@@ -592,7 +597,7 @@ inline void Source::lowInterpAll(const Vec2<float> &rings, int mask, int64_t j, 
     };
     int c = 0;
     for (; c + 1 < C; c += 2) {
-        float o0, o1;
+        float o0 = 0.f, o1 = 0.f;
         dotPair(g, src(c, t0), src(c + 1, t1), lP, o0, o1);
         acc[c] += sg * o0;
         acc[c + 1] += sg * o1;

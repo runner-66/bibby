@@ -7,8 +7,8 @@ Bibby is the time-stretch engine intended to be used in a free and open-source D
 ## Signal path
 
 ```
-fill()  ->  front end  ->  low split  ->  phase vocoder  ->  sinc resampler  ->  out
-            formant          |               ^    ^           pitch
+fill()  ->  front end  ->  low split  ->  phase vocoder  ->  limiter  ->  sinc resampler  ->  out
+            formant          |               ^    ^         (gain)         pitch
             high-pass        +-> low vocoder +    |
                   |                               |
                   +-------->  grains (optional, highs only)
@@ -25,7 +25,9 @@ fill()  ->  front end  ->  low split  ->  phase vocoder  ->  sinc resampler  -> 
    their onset. See below.
 4. **Grains** (`bibby_set_crisp`). Above a crossover (1.5 kHz up to 2x stretch) steady bins are
    taken from a time-domain grain stretcher. This keeps hits sharp.
-5. **Resampler.** Pitch and varispeed are a resampling of the stretched signal. The vocoder
+5. **Limiter** (`bibby_set_limiter`). A stretch can push peaks over full scale. The vocoder output
+   passes a 20 ms lookahead limiter that keeps clipping the input already had. See below.
+6. **Resampler.** Pitch and varispeed are a resampling of the stretched signal. The vocoder
    stretches by `tempo change x pitch`, then the resampler brings the length back.
 
 Stereo is processed as a weighted mid/side pair (`M = 0.6L + 0.4R`, `S = 0.6L - 0.4R`) with one
@@ -217,6 +219,31 @@ read position slides back onto whole samples (at most 0.2 cents) and the resampl
 
 After a tempo change, a phase vocoder keeps phase offsets on steady material until an onset or a
 seek resets them. The level is right but the waveform is not a copy of the input.
+
+### A limiter that keeps the input's clipping
+
+The vocoder keeps the level of every component but not how their peaks line up, so a loud master
+comes out up to 5 dB over full scale at 1.5x. The engine has no way to know the host won't clip
+it, so it limits itself.
+
+The limiter is its own class (`src/limiter.h`, `src/limiter.cpp`). It sits between the overlap-add and the FIFO and works one sample at a time. A sample's wanted
+gain is the ceiling over its linked peak, the gain at each point is the minimum over 10 ms either
+side, and the output gain is the mean of that over the same span. Every value in the mean is at
+or below the sample's own wanted gain, so no peak stays above the ceiling, and the gain moves
+slowly enough not to distort bass. The FIFO keeps the raw samples. `render` applies the gain at the read
+position, so pitch shifts and the crossfade tail see the same signal. The price is a 20 ms
+lookahead: the vocoder runs that much further ahead of the output (`Limiter::lookahead()`, added to `needEnd` in `Source::process`).
+
+Material that was clipped to begin with should stay clipped, not be pulled down by 2 to 5 dB. The
+front end looks for hard clipping in the raw left and right channels (three or more equal samples
+at 0.5 or above), since the vocoder frame is a mid/side mix with the low band taken out and no
+longer has flat tops. A frame that contains clipping adds its window weight to the limiter's `clipWeight`, next to
+`olaW`, so the flag is smeared by the same overlap-add as the audio. A FIFO sample is "clipped" if
+at least half its weight came from such frames, which spreads the clipping about 45 ms either side.
+Those samples are not limited. They pass through a soft knee that starts 1 dB under the clip level
+and is flat at the clip level, so the vocoder's overshoot around a clipped passage goes back to a
+flat top. With no stretch and no pitch change nothing is flagged, so input within the ceiling passes
+unchanged. A square wave or a rectangular pulse looks the same as clipping and gets the same treatment.
 
 ## Cost
 

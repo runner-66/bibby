@@ -20,11 +20,9 @@
 
 namespace bibby {
 
-bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF,
-          int dTol, int xf)
+bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF, int dTol, int xf)
 {
-    if (!f || channels < 1 || channels > 48 || !(inR >= 8000 && inR <= 384000) ||
-        !(outR >= 1000 && outR <= 768000))
+    if (!f || channels < 1 || channels > 48 || !(inR >= 8000 && inR <= 384000) || !(outR >= 1000 && outR <= 768000))
         return false;
     // The resampler steps at most kMaxQ input samples per output sample either way.
     if (inR / outR > kMaxQ || outR / inR > kMaxQ) return false;
@@ -35,7 +33,7 @@ bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double out
     outRate = outR;
     rateRatio = inR / outR;
     // Not finite or not positive: the default. Capped so that minFactor * pitch stays under kMaxFactor.
-minFactor = std::isfinite(minF) && minF > 0 ? std::min(minF, 1.0f) : 0.1f;
+    minFactor = std::isfinite(minF) && minF > 0 ? std::min(minF, 1.0f) : 0.1f;
     // Default: a quarter of a second of input (11050 at 44.1 kHz), so it means the same at every rate
     driftTol = dTol > 0 ? dTol : (int)std::lround(11050.0 * inR / 44100.0);
     N = fftSizeFor(inR);
@@ -52,8 +50,7 @@ minFactor = std::isfinite(minF) && minF > 0 ? std::min(minF, 1.0f) : 0.1f;
     Xi.assign(C, NB);
     Rr.assign(NB, 0.f);
     Ri.assign(NB, 0.f);
-    for (auto *vec : {&mag, &ph, &phPrev, &fbin, &omega, &phs, &rotc, &rots, &peakTheta})
-        vec->assign(NB, 0.f);
+    for (auto *vec : {&mag, &ph, &phPrev, &fbin, &omega, &phs, &rotc, &rots, &peakTheta}) vec->assign(NB, 0.f);
     histCap = N / (4 * (N / 64)) + 2;  // L <= N/(4*Ha)+1 with Ha >= N/64
     hist.assign(histCap, NB);
     fIdx.assign(NB, 0);
@@ -102,6 +99,7 @@ minFactor = std::isfinite(minF) && minF > 0 ? std::min(minF, 1.0f) : 0.1f;
     int64_t F2 = nextPow2(4 * (int64_t)N);
     feMask = F2 - 1;
     feFifo.assign(C, F2);
+    lim.init(C, feH, F2, F, 2 * N, inR);
     feT.assign(feM, 0.f);
     feT2.assign(feM, 0.f);
     feXr.assign(feM / 2 + 1, 0.f);
@@ -246,7 +244,7 @@ void Source::updateWindows(double rw, bool frozen)
     else if (winPow == 3 && rw < 1.5 * 0.995) p = 4;
     // compression window below 0.75, with hysteresis so the drift nudge cannot
     // flip it back and forth at exactly 0.75
-    bool comp;
+    bool comp = false;
     if (frozen) comp = false;
     else if (!winValid) comp = rw < 0.75;
     else comp = winCompress ? rw < 0.75 : rw < 0.75 * 0.995;
@@ -254,7 +252,7 @@ void Source::updateWindows(double rw, bool frozen)
     winPow = p;
     winCompress = comp;
     winValid = true;
-    const WinSet &w = winSets[p - 3][comp];
+    const WinSet &w = winSets[p - 3][comp];  // NOLINT(clang-analyzer-security.ArrayBound): p is 3 or 4
     auto view = [](const Vec<float> &t) { return Row<const float>{t.data(), t.size()}; };
     wa = view(w.wa);
     ws = view(w.ws);
@@ -305,12 +303,12 @@ void Source::buildWindows(WinSet &w, int p, bool comp)
 }
 
 void Source::rotate(int n, const float *__restrict base, float *__restrict phsOut, float *__restrict rc,
-            float *__restrict rs, float *__restrict thOut)
+                    float *__restrict rs, float *__restrict thOut)
 {
     const double *__restrict th = rotTh.data();
     const float *__restrict g = rotG.data();
     for (int k = 0; k < n; k++) {
-        double sn, cs;
+        double sn = 0, cs = 0;
         sinCos(th[k], sn, cs);
         phsOut[k] = (float)wrapPhase(base[k] + th[k]);
         rc[k] = (float)(cs * g[k]);
@@ -329,7 +327,8 @@ void Source::transientParams(double &gain2, double &rampK) const
     gain2 = noStretch() ? 1.0 : S1 > 0 ? std::min(4.0, winSum2 / S1) : 1.0;
     // The window fades an onset that falls off the frame centre. The gain makes up for it, up to
     // 1.5 times. Attacks between 1 and 5 kHz came out 0.3 to 0.6 dB short without it, and kicks sounded softer.
-    if (!noStretch()) gain2 *= std::min(1.5, (double)prod[H2] / std::max(1e-12f, prod[std::clamp(H2 + onsetD, 0, N - 1)]));
+    if (!noStretch())
+        gain2 *= std::min(1.5, (double)prod[H2] / std::max(1e-12f, prod[std::clamp(H2 + onsetD, 0, N - 1)]));
     rampK = kTwoPi * onsetD * (1.0 - rPrev) / N;
 }
 
@@ -376,6 +375,7 @@ void Source::prime()
     sCur = H2;
     hsAcc = 0;
     emitted = 0;
+    lim.beginStream();
     resPos = H2;  // output starts exactly at frame 0's centre, no discard needed
     frameCount = 0;
     histCount = 0;
@@ -407,14 +407,11 @@ void Source::prime()
     olaGain = hsNom / sumProd;
 }
 
-double Source::clampFactor(double rr) const
-{
-    return std::clamp(rr, minStretch(), kMaxFactor);
-}
+double Source::clampFactor(double rr) const { return std::clamp(rr, minStretch(), kMaxFactor); }
 
 void Source::unitBegin()
 {
-    double dist;  // input distance from the previous virtual frame
+    double dist = 0;  // input distance from the previous virtual frame
     double rNew = r;
     frameAnalysed = false;
     if (freeze && frameCount < 2) {
@@ -538,6 +535,7 @@ void Source::emitUpTo(int64_t upto)
         int o = (int)(idx & olaMask);
         float norm = 1.0f / std::max(olaW[o], kMinWeight);
         const float hbNorm = 1.0f / std::max(hbW[o], kMinWeight);
+        const bool masked = lim.on() && lim.takeMask(o, norm);
         olaW[o] = hbW[o] = 0.f;
         for (int c = 0; c < C; c++) {
             chTmp[c] = ola[c][o] * norm + hbOla[c][o] * hbNorm;
@@ -546,7 +544,12 @@ void Source::emitUpTo(int64_t upto)
         lowInterpAll(lFin, kLowRing - 1, idx, 1.f, chTmp.data());
         inverseTransform(chTmp.data());
         int64_t f = idx & fifoMask;
-        for (int c = 0; c < C; c++) fifo[c][f] = chTmp[c];
+        float pk = 0.f;
+        for (int c = 0; c < C; c++) {
+            fifo[c][f] = chTmp[c];
+            pk = std::max(pk, std::fabs(chTmp[c]));
+        }
+        if (lim.on()) lim.step(idx, pk, masked);
     }
     if (upto > emitted) emitted = upto;
 }
@@ -556,6 +559,7 @@ void Source::unitAna(int c)
     const float *fr = frame[c].data();
     for (int i = 0; i < N; i++) tmp[(i + H2) & (N - 1)] = fr[i] * wa[i];
     fft.forward(tmp.data(), Xr[c].data(), Xi[c].data());
+    if (c == 0) lim.beginFrame(feRd, N, noStretch());
     if (c == 0) lowAnalyse();
     if (c == 0) {
         for (int i = 0; i < N; i++) tmp[(i + H2) & (N - 1)] = fr[i] * wa[i] * ramp[i];
@@ -606,7 +610,7 @@ void Source::unitPeaks()
     auto dk = [&](int k) -> int { return k == 0 ? 1 : k < B ? 0 : fIdx[k] - k; };
     int nc = 0;
     for (int k = 1; k < top; k++) {
-        bool c;
+        bool c = false;
         if (k < B) c = true;
         else if (k < 2 * B) c = dk(k) < 1 && dk(k - 1) >= 0;
         else c = dk(k) < 1 && dk(k - 1) > 0;
@@ -615,7 +619,7 @@ void Source::unitPeaks()
     }
     for (int i = 0; i < nc; i++) {
         const int k = cand[i];
-        bool acc;
+        bool acc = false;
         if (k < n64) {
             acc = true;
         } else if (k < n8) {
@@ -703,7 +707,7 @@ void Source::unitTrans()
         const double cen = rEnew[g] > 0 ? -rCnum[g] / rEnew[g] : 0.0;
         const double Eg = rEnew[g];
         rCen[g] = cen;
-        int st;
+        int st = 0;
         if (flux <= 0.75) {
             st = 0;
         } else if (cen <= lo || fc <= gl) {
@@ -765,8 +769,8 @@ void Source::unitTrans()
         for (int k = 0; k < NB && k * inRate / N < 1100; k++) lo4[state[k]] += mag[k] * mag[k];
         TRACE("frame %lld a=%.0f Ha=%d r=%.4f fc=%.3f pend=%d d=%d peaks=%d E=%.3g e0..3=%.2g/%.2g/%.2g/%.2g "
               "low0..3=%.2g/%.2g/%.2g/%.2g\n",
-              (long long)frameCount, aCur, Ha, r, fc, (int)pending, onsetD, nPeaks, Etot, en[0], en[1], en[2],
-              en[3], lo4[0], lo4[1], lo4[2], lo4[3]);
+              (long long)frameCount, aCur, Ha, r, fc, (int)pending, onsetD, nPeaks, Etot, en[0], en[1], en[2], en[3],
+              lo4[0], lo4[1], lo4[2], lo4[3]);
     }
 #endif
     // push history
@@ -797,7 +801,7 @@ void Source::unitPhase()
     // its analysis phase plus a linear ramp that moves the onset to rprev * onsetD, and is
     // scaled by G and the window make-up (see transientParams). Resetting the phase,
     // not accumulating it, gives the right click timing and level.
-    double gain2, rampK;
+    double gain2 = 1.0, rampK = 0.0;
     transientParams(gain2, rampK);
     // An onset is re-anchored only in the first pass of a frame. In the later passes of a
     // multi-pass frame the region advances like state 0, and the next frame sees prev = 0.
@@ -805,7 +809,7 @@ void Source::unitPhase()
         for (int k = 0; k < NB; k++)
             if (state[k] == 2) state[k] = 0;
     for (int k = 0; k < NB; k++) {
-        double th, gain = 1.0;
+        double th = 0.0, gain = 1.0;
         if (k < lFollow && state[k] != 2 && lowLeads(k)) {
             th = lTh[2 * k];  // state 1 here is held in unitRotOla too
         } else if (state[k] == 2) {
@@ -861,8 +865,10 @@ void Source::unitRotOla(int c)
         float x = tOut[(i + H2) & (N - 1)] * ws[i];
         o[(start + i) & olaMask] += x;
     }
-    if (c == 0)
+    if (c == 0) {
         for (int i = 0; i < N; i++) olaW[(start + i) & olaMask] += prod[i];
+        lim.addFrame(start, prod.data(), N);
+    }
     bandOla(c);
     lowSynth(c);
 }
@@ -878,9 +884,7 @@ void Source::runUnit()
         return;
     }
     switch (unit) {
-    case U_BEGIN:
-        unitBegin();
-        break;
+    case U_BEGIN: unitBegin(); break;
     case U_ANA:
         unitAna(unitCh);
         if (++unitCh >= C) {
@@ -919,8 +923,7 @@ void Source::runUnit()
         unitRotOla(unitCh);
         if (++unitCh >= C) finishPass();
         break;
-    default:
-        unit = U_BEGIN;
+    default: unit = U_BEGIN;
     }
 }
 
@@ -968,7 +971,7 @@ double Source::process(float **out, int n)
         // vocoder samples needed for m outputs
         auto needEnd = [&]() {
             double last = resPos + (m - 1) * q;
-            return (int64_t)std::floor(last) + resHalf + 2;
+            return (int64_t)std::floor(last) + resHalf + 2 + lim.lookahead();
         };
         int guard = 0;
         bool stalled = false;

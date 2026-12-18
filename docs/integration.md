@@ -48,10 +48,25 @@ memory. A negative `frames` means read backwards.
 | `formant_hold` | 1: the spectral envelope stays with the source. 0: it follows the pitch |
 | `formant_shift_semitones` | formant knob, used only while `formant_hold` is 1 |
 | `bibby_set_crisp` | 0 to 1, sharper highs from grains. A slider fits better than a button |
+| `bibby_set_limiter` | output ceiling, linear. 1.0 by default, 0 is off. See below |
 
 Formant hold is meant for vocal stems. Sparse tonal material pitched an octave or more under it
 comes out a few dB quieter (3 to 9 dB for a lone tone an octave up), so don't switch it on for
 every stem.
+
+## Peaks above full scale
+
+Stretching moves the phases of a mix against each other, so a loud master with no headroom can
+come out several dB over full scale. Bibby limits that by default: a 20 ms lookahead brings
+peaks down to the ceiling and leaves everything under it alone. Where the input was hard clipped
+(three or more equal samples in a row at 0.5 or above) its clipping is kept, so a track that was
+clipped on purpose does not pump. Those regions pass through a soft knee that starts 1 dB under
+the clip level and never goes above it, which takes the plateau down by about 0.2 dB. With no
+stretch and no pitch change, input within the ceiling comes out unchanged, clipped or not. Flat
+tops of three or more equal samples at 0.5 or above count as clipping, so a synthetic
+square wave is treated like a clipped one. If the host has its own limiter, call
+`bibby_set_limiter(s, 0)` before the first `bibby_seek`. Pitch shift and varispeed can still
+overshoot the ceiling by a fraction of a dB, from the resampler.
 
 ## How soon a change is heard
 

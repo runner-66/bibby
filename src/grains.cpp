@@ -138,7 +138,7 @@ void Source::makeGrains(double upto)
             auto val = [&](int64_t t) {
                 const int64_t b = t + di - (kTaps / 2 - 1);
                 float tmpv[kTaps];
-                const float *src;
+                const float *src = nullptr;
                 if (b >= hpFrom && (b & feMask) + kTaps <= feMask + 1) {
                     src = x + (b & feMask);
                 } else {
@@ -214,7 +214,7 @@ const float *Source::bandTaper(int P)
     float *bw = bandWin[s].data();
     const double step = kPi / (2 * P);
     for (int i = 0; i < 2 * P; i++) {
-        double sn, cs;
+        double sn = 0, cs = 0;
         sinCos(step * (i + 0.5), sn, cs);
         bw[i] = (float)sn;
     }
@@ -235,8 +235,7 @@ void Source::bandOla(int c)
         yBufI[NB - 1] = 0.f;
         fft.inverse(yBufR.data(), yBufI.data(), tOut.data());
         float *o = hbOla[c].data();
-        for (int i = 0; i < 2 * P; i++)
-            o[(start + i) & olaMask] += tOut[(i - P) & (N - 1)] * win[i];
+        for (int i = 0; i < 2 * P; i++) o[(start + i) & olaMask] += tOut[(i - P) & (N - 1)] * win[i];
     }
     if (c == 0)
         for (int i = 0; i < 2 * P; i++) hbW[(start + i) & olaMask] += win[i] * win[i];

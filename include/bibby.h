@@ -69,9 +69,8 @@ typedef void (*bibby_fill_fn)(void *user, int64_t pos, int frames, float **chans
  * Returns NULL on bad arguments or allocation failure, in every build. The source takes one block
  * of memory of bibby_memory_size(channels, in_rate) bytes plus the small source object itself.
  */
-BIBBY_API bibby_source *bibby_create(bibby_fill_fn fill, void *user, int channels, double in_rate,
-                                     double out_rate, float min_factor, int drift_tol,
-                                     int xfade);
+BIBBY_API bibby_source *bibby_create(bibby_fill_fn fill, void *user, int channels, double in_rate, double out_rate,
+                                     float min_factor, int drift_tol, int xfade);
 BIBBY_API void bibby_destroy(bibby_source *s);
 
 /*
@@ -103,8 +102,8 @@ BIBBY_API void bibby_set_ratios(bibby_source *s, double time_ratio, double pitch
  *                     character when pitched). 0: the envelope follows the pitch.
  *   formant_shift_semitones  formant knob, only used with formant_hold. 0 = source formants.
  */
-BIBBY_API void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, double pitch_semitones,
-                              int formant_hold, double formant_shift_semitones);
+BIBBY_API void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, double pitch_semitones, int formant_hold,
+                              double formant_shift_semitones);
 
 /*
  * Crisp highs, an amount from 0 to 1. Highs are stretched as short grains instead of by the
@@ -117,6 +116,19 @@ BIBBY_API void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, dou
  * without a click.
  */
 BIBBY_API void bibby_set_crisp(bibby_source *s, double amount);
+
+/*
+ * Output ceiling, linear (default 1.0, 0 = off). Stretching can push a loud master past full
+ * scale. The limiter looks 20 ms ahead and brings those peaks down to the ceiling. It costs no
+ * extra latency in the reported position, but the vocoder runs 20 ms further ahead of the output. Where the input itself was
+ * hard clipped (three or more equal samples in a row at the peak) its clipping is kept: those
+ * regions are not limited and pass through a soft knee that starts 1 dB under the clip level and
+ * never goes above it. With no stretch or pitch change input that is within the ceiling comes
+ * out unchanged, clipped or not. A change from off to
+ * on or back takes effect at the next bibby_seek, a change of the ceiling at once. Pitch shift
+ * and varispeed can still overshoot the ceiling by a fraction of a dB, from the resampler.
+ */
+BIBBY_API void bibby_set_limiter(bibby_source *s, double ceiling);
 
 /* Render exactly n frames per channel into out[c][0..n). Returns the new input position. */
 BIBBY_API double bibby_process(bibby_source *s, float **out, int n);
@@ -140,16 +152,16 @@ BIBBY_API int bibby_fft_size(const bibby_source *s);
  * keeps working when fields are added at the end. 0 means the full current size.
  */
 typedef struct {
-    int struct_size;      /* in: size of the caller's struct */
+    int struct_size; /* in: size of the caller's struct */
     int fft_size;
-    int analysis_hop;     /* current Ha */
-    int passes;           /* current multi-pass count k */
-    double factor;        /* current vocoder factor r (after drift nudge) */
-    double drift;         /* last measured drift, input samples */
-    int64_t frames;       /* analysis frames since the last seek */
-    int64_t pulls;        /* fill calls since creation */
-    int64_t resyncs;      /* hard resyncs since creation */
-    int64_t stalls;       /* blocks rendered as silence because the engine fell behind, should stay 0 */
+    int analysis_hop; /* current Ha */
+    int passes;       /* current multi-pass count k */
+    double factor;    /* current vocoder factor r (after drift nudge) */
+    double drift;     /* last measured drift, input samples */
+    int64_t frames;   /* analysis frames since the last seek */
+    int64_t pulls;    /* fill calls since creation */
+    int64_t resyncs;  /* hard resyncs since creation */
+    int64_t stalls;   /* blocks rendered as silence because the engine fell behind, should stay 0 */
 } bibby_stats;
 BIBBY_API void bibby_get_stats(const bibby_source *s, bibby_stats *out);
 

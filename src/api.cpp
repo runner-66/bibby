@@ -17,7 +17,6 @@
 
 #include "source.h"
 
-
 using bibby::Arena;
 using bibby::ArenaScope;
 using bibby::Source;
@@ -51,7 +50,8 @@ size_t measure(bibby_fill_fn fill, void *user, int channels, double in_rate, dou
     a.scratch = (char *)std::malloc(a.scratchCap);
     bibby_source *probe = new (std::nothrow) bibby_source;
     size_t need = 0;
-    if (a.scratch && probe && buildSource(probe, a, fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade))
+    if (a.scratch && probe &&
+        buildSource(probe, a, fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade))
         need = a.used;
     delete probe;
     std::free(a.scratch);
@@ -81,9 +81,7 @@ bibby_source *bibby_create(bibby_fill_fn fill, void *user, int channels, double 
 }
 
 size_t bibby_memory_size(int channels, double in_rate)
-{
-    return measure(dummyFill, nullptr, channels, in_rate, in_rate, 0.1f, 0, 0);
-}
+{ return measure(dummyFill, nullptr, channels, in_rate, in_rate, 0.1f, 0, 0); }
 
 void bibby_destroy(bibby_source *s)
 {
@@ -99,8 +97,8 @@ void bibby_set_ratios(bibby_source *s, double time_ratio, double pitch, double f
     s->s.setRatios(time_ratio, pitch, formant);
 }
 
-void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, double pitch_semitones,
-                    int formant_hold, double formant_shift_semitones)
+void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, double pitch_semitones, int formant_hold,
+                    double formant_shift_semitones)
 {
     if (!s) return;
     if (!std::isfinite(speed)) speed = 1;
@@ -125,9 +123,18 @@ void bibby_set_crisp(bibby_source *s, double amount)
     s->s.crisp = amount > 0 ? std::min(amount, 1.0) : 0.0;  // NaN counts as off
 }
 
+void bibby_set_limiter(bibby_source *s, double ceiling)
+{
+    if (!s) return;
+    s->s.lim.setCeiling(std::isfinite(ceiling) && ceiling > 0 ? std::min(ceiling, 16.0) : 0.0);
+}
+
 double bibby_process(bibby_source *s, float **out, int n) { return s && out ? s->s.process(out, n) : 0.0; }
 double bibby_get_position(const bibby_source *s) { return s ? s->s.E : 0.0; }
-void bibby_seek(bibby_source *s, double pos) { if (s) s->s.seek(pos); }
+void bibby_seek(bibby_source *s, double pos)
+{
+    if (s) s->s.seek(pos);
+}
 int bibby_latency(const bibby_source *s) { return s ? s->s.latency() : 0; }
 int bibby_fft_size(const bibby_source *s) { return s ? s->s.N : 0; }
 

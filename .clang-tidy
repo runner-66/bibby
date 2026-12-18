@@ -1,0 +1,51 @@
+# Static checks, run by CI over src/, cli/, bench/ and tests/ (see tools/lint.sh). Warnings are
+# errors. Off on purpose, because the DSP code does these everywhere and on purpose:
+#   narrowing conversions (float, double and integer indices mix), signed bitwise (masks on
+#   int64 ring indices), integer division (exact halves in a float expression), const
+#   correctness and DeMorgan rewrites (style), branch clones and dead stores (symmetry kept
+#   for readability), enum size and struct padding (not a concern here), internal linkage.
+Checks: >
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  concurrency-*,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-missing-std-forward,
+  cppcoreguidelines-prefer-member-initializer,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-special-member-functions,
+  misc-*,
+  modernize-deprecated-headers,
+  modernize-loop-convert,
+  modernize-make-unique,
+  modernize-use-bool-literals,
+  modernize-use-emplace,
+  modernize-use-equals-default,
+  modernize-use-equals-delete,
+  modernize-use-nullptr,
+  modernize-use-override,
+  modernize-use-using,
+  performance-*,
+  readability-container-size-empty,
+  readability-delete-null-pointer,
+  readability-redundant-member-init,
+  readability-simplify-boolean-expr,
+  -bugprone-branch-clone,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-integer-division,
+  -bugprone-signed-bitwise,
+  -clang-analyzer-deadcode.DeadStores,
+  -clang-analyzer-optin.performance.Padding,
+  -misc-const-correctness,
+  -misc-use-internal-linkage,
+  -performance-enum-size,
+  -readability-simplify-boolean-expr,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-narrowing-conversions,
+  -misc-include-cleaner,
+  -misc-non-private-member-variables-in-classes,
+  -misc-no-recursion,
+  -misc-use-anonymous-namespace
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(src|include|cli|bench|tests)/.*'
+FormatStyle: file

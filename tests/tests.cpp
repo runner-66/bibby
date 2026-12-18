@@ -56,14 +56,14 @@ void operator delete(void *p, size_t) noexcept { std::free(p); }
 void operator delete(void *p, const std::nothrow_t &) noexcept { std::free(p); }
 
 static int g_fail = 0;
-#define CHECK(cond, ...)                                     \
-    do {                                                     \
-        if (!(cond)) {                                       \
-            std::printf("FAIL %s:%d: ", __FILE__, __LINE__); \
-            std::printf(__VA_ARGS__);                        \
-            std::printf("\n");                               \
-            g_fail++;                                        \
-        }                                                    \
+#define CHECK(cond, ...)                                                                                               \
+    do {                                                                                                               \
+        if (!(cond)) {                                                                                                 \
+            std::printf("FAIL %s:%d: ", __FILE__, __LINE__);                                                           \
+            std::printf(__VA_ARGS__);                                                                                  \
+            std::printf("\n");                                                                                         \
+            g_fail++;                                                                                                  \
+        }                                                                                                              \
     } while (0)
 
 struct Input {
@@ -95,11 +95,13 @@ static Input sine(int channels, double sec, double f, double sr = 44100, double 
 }
 
 static std::vector<std::vector<float>> render(Input &in, double tr, double pitch, int total, int block,
-                                              int firstBlock = 0, double sr = 44100, long *allocs = nullptr)
+                                              int firstBlock = 0, double sr = 44100, long *allocs = nullptr,
+                                              double ceiling = 1.0)
 {
     int C = (int)in.ch.size();
     bibby_source *s = bibby_create(fillCb, &in, C, sr, sr, 0.1f, 0, 0);
     bibby_set_ratios(s, tr, pitch, 1.0);  // formant hold off
+    bibby_set_limiter(s, ceiling);
     bibby_seek(s, 0);
     std::vector<std::vector<float>> out(C, std::vector<float>(total + block));
     std::vector<float *> p(C);
@@ -185,6 +187,78 @@ static void testBlockIndependence()
     }
 }
 
+static double peakOf(const std::vector<float> &x, size_t a, size_t b)
+{
+    double m = 0;
+    for (size_t i = a; i < b; i++) m = std::max(m, (double)std::fabs(x[i]));
+    return m;
+}
+
+// Hot material is brought to the ceiling, and hard clipped material keeps its clipping.
+static void testLimiter()
+{
+    const double st = 1.5;
+    const int total = (int)(3.0 * 44100 * st);
+    const size_t a = 22050, b = total - 22050;
+    // 1. Over the ceiling and not clipped: limited, level close to the ceiling
+    {
+        Input in = sine(2, 3.0, 220, 44100, 0.9);
+        long allocs = -1;
+        auto out = render(in, 1 / st, 1.0, total, 512, 0, 44100, &allocs, 0.6);
+        double pk = std::max(peakOf(out[0], a, b), peakOf(out[1], a, b));
+        double db = 20 * std::log10(rms(out[0], a, b) / (0.6 / std::sqrt(2.0)));
+        CHECK(allocs == 0, "limiter: %ld allocations", allocs);
+        CHECK(pk <= 0.6 + 1e-4, "limiter: peak %.4f over the 0.6 ceiling", pk);
+        CHECK(std::fabs(db) < 1.0, "limiter: level %+.2f dB from the ceiling", db);
+        std::printf("  limiter hot sine: peak %.4f, level %+.2f dB of ceiling\n", pk, db);
+    }
+    // 2. Under the ceiling, or the limiter off: untouched, identical
+    {
+        Input a1 = sine(2, 3.0, 220, 44100, 0.9), a2 = a1;
+        auto on = render(a1, 1 / st, 1.0, total, 512);
+        auto off = render(a2, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 0.0);
+        double d = 0;
+        for (int i = 0; i < total; i++) d = std::max(d, (double)std::fabs(on[0][i] - off[0][i]));
+        CHECK(d == 0, "limiter: output under the ceiling differs from limiter off by %g", d);
+    }
+    // 3. Hard clipped at 0.8 (both channels, same flat tops): clipping kept, nothing above it
+    {
+        Input in = sine(2, 3.0, 110, 44100, 1.3);
+        for (auto &ch : in.ch)
+            for (auto &x : ch) x = std::max(-0.8f, std::min(0.8f, x));
+        Input in2 = in;
+        auto on = render(in, 1 / st, 1.0, total, 512);
+        auto off = render(in2, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 0.0);
+        double pk = peakOf(on[0], a, b);
+        double db = 20 * std::log10(rms(on[0], a, b) / rms(off[0], a, b));
+        CHECK(pk <= 0.8 + 1e-4, "limiter: clipped input comes out at %.4f, over its own 0.8", pk);
+        CHECK(db > -1.0, "limiter: clipped input lost %.2f dB", -db);
+        std::printf("  limiter clipped sine: peak %.4f, level %+.2f dB against limiter off\n", pk, db);
+    }
+    // 4. Hard clipped, no stretch: passed through untouched
+    {
+        Input in = sine(2, 2.0, 110, 44100, 1.3);
+        for (auto &ch : in.ch)
+            for (auto &x : ch) x = std::max(-0.8f, std::min(0.8f, x));
+        Input in2 = in;
+        auto on = render(in, 1.0, 1.0, 2 * 44100, 512);
+        auto off = render(in2, 1.0, 1.0, 2 * 44100, 512, 0, 44100, nullptr, 0.0);
+        double d = 0;
+        for (int i = 0; i < 2 * 44100; i++) d = std::max(d, (double)std::fabs(on[0][i] - off[0][i]));
+        CHECK(d == 0, "limiter: clipped input at 1x differs from limiter off by %g", d);
+    }
+    // 5. The limited output does not depend on the block size
+    {
+        Input x1 = sine(2, 2.0, 220, 44100, 0.9), x2 = x1;
+        int n = (int)(2.0 * 44100 * st);
+        auto o1 = render(x1, 1 / st, 1.0, n, 64, 0, 44100, nullptr, 0.6);
+        auto o2 = render(x2, 1 / st, 1.0, n, 4096, 0, 44100, nullptr, 0.6);
+        double d = 0;
+        for (int i = 0; i < n; i++) d = std::max(d, (double)std::fabs(o1[0][i] - o2[0][i]));
+        CHECK(d == 0, "limiter: block size changes the limited output (%g)", d);
+    }
+}
+
 static void testFreeze()
 {
     Input in = sine(1, 2.0, 440);
@@ -247,7 +321,10 @@ static void testTiming()
         int on = 0;
         for (int i = c - 6000; i < c + 6000; i++) {
             acc += out[0][i] * out[0][i];
-            if (acc >= 0.05 * tot) { on = i - c; break; }
+            if (acc >= 0.05 * tot) {
+                on = i - c;
+                break;
+            }
         }
         std::printf("  click stretch %-4g onset %+d samples\n", st, on);
         CHECK(std::abs(on) < 64, "stretch %g: click at %+d samples", st, on);
@@ -288,7 +365,8 @@ static void testChannels()
     m.ch.assign(4, std::vector<float>(n, 0.f));
     for (int i = 0; i < n; i++) m.ch[2][i] = (float)(0.4 * std::sin(2 * M_PI * 220 * i / sr));
     o = run(m, 1.3);
-    double c2 = rms(o[2], 0, o[2].size()), others = rms(o[0], 0, o[0].size()) + rms(o[1], 0, o[1].size()) + rms(o[3], 0, o[3].size());
+    double c2 = rms(o[2], 0, o[2].size()),
+           others = rms(o[0], 0, o[0].size()) + rms(o[1], 0, o[1].size()) + rms(o[3], 0, o[3].size());
     CHECK(c2 > 0.2 && others < 1e-5 * c2, "4-channel leak: ch2 %g, others %g", c2, others);
 }
 
@@ -306,7 +384,8 @@ static double peakFreq(const std::vector<float> &x, size_t a, size_t n, double s
     double best = 0, bf = 0;
     // the coarse scan reads every 4th sample, fewer at low rates so 2 kHz does not alias
     const size_t step = (size_t)std::min(4, std::max(1, (int)(sr / 5000)));
-    for (double f = 100; f < 2000; f += 1.0) {
+    for (int fi = 100; fi < 2000; fi++) {
+        const double f = fi;
         double re = 0, im = 0;
         for (size_t i = 0; i < n; i += step) {
             double w = 0.5 - 0.5 * std::cos(2 * M_PI * i / n);
@@ -314,7 +393,10 @@ static double peakFreq(const std::vector<float> &x, size_t a, size_t n, double s
             im += w * x[a + i] * std::sin(2 * M_PI * f * i / sr);
         }
         double m = re * re + im * im;
-        if (m > best) { best = m; bf = f; }
+        if (m > best) {
+            best = m;
+            bf = f;
+        }
     }
     double lo = bf - 1, hi = bf + 1;
     for (int it = 0; it < 40; it++) {  // golden-ish refine
@@ -328,7 +410,8 @@ static double peakFreq(const std::vector<float> &x, size_t a, size_t n, double s
             }
             return re * re + im * im;
         };
-        if (mag(m1) < mag(m2)) lo = m1; else hi = m2;
+        if (mag(m1) < mag(m2)) lo = m1;
+        else hi = m2;
     }
     return 0.5 * (lo + hi);
 }
@@ -427,7 +510,8 @@ static void testModulated()
         Input in;
         in.ch.assign(1, std::vector<float>(n));
         for (int i = 0; i < n; i++)
-            in.ch[0][i] = (float)(0.5 * std::sin(2 * M_PI * 330 * i / sr) * (0.5 + 0.5 * std::sin(2 * M_PI * 4.0 * i / sr)));
+            in.ch[0][i] =
+                (float)(0.5 * std::sin(2 * M_PI * 330 * i / sr) * (0.5 + 0.5 * std::sin(2 * M_PI * 4.0 * i / sr)));
         auto o = render(in, 1 / st, 1.0, (int)(n * st), 256);
         const int a = (int)(0.3 * st * sr), b = (int)(2.7 * st * sr), L = sr / 100;
         double e2 = 0, r2 = 0;
@@ -471,10 +555,12 @@ static void testModulated()
 static void testRates()
 {
     // the power of two nearest 89 ms: 85 or 93 ms at the common rates, 64 ms between them
-    struct { double sr; int n; } cases[] = {{8000, 512},     {11025, 1024},   {16000, 1024},   {22050, 2048},
-                                            {32000, 2048},   {44100, 4096},   {48000, 4096},   {64000, 4096},
-                                            {88200, 8192},   {96000, 8192},   {176400, 16384}, {192000, 16384},
-                                            {352800, 32768}, {384000, 32768}};
+    struct {
+        double sr;
+        int n;
+    } cases[] = {{8000, 512},     {11025, 1024},   {16000, 1024},   {22050, 2048},  {32000, 2048},
+                 {44100, 4096},   {48000, 4096},   {64000, 4096},   {88200, 8192},  {96000, 8192},
+                 {176400, 16384}, {192000, 16384}, {352800, 32768}, {384000, 32768}};
     Input in = sine(1, 0.1, 440);
     for (auto &c : cases) {
         bibby_source *s = bibby_create(fillCb, &in, 1, c.sr, c.sr, 0.1f, 11050, 0);
@@ -488,7 +574,10 @@ static void testRates()
     bibby_seek(s, 0);
     std::vector<float> o(96000);
     float *p = o.data();
-    for (int i = 0; i < 96000; i += 480) { p = o.data() + i; bibby_process(s, &p, 480); }
+    for (int i = 0; i < 96000; i += 480) {
+        p = o.data() + i;
+        bibby_process(s, &p, 480);
+    }
     double f = peakFreq(o, 24000, 32768, 48000);
     CHECK(std::fabs(1200 * std::log2(f / 1000)) < 0.5, "rate conversion pitch: %g Hz", f);
     double lv = rms(o, 24000, 72000);
@@ -497,17 +586,18 @@ static void testRates()
     bibby_destroy(s);
 }
 
-
 // ---- DJ deck control: pitch lock, scrubbing, live formant switching ----
 struct Deck {
     Input in;
     bibby_source *s = nullptr;
     std::vector<float> out;
-    explicit Deck(double f) : in(sine(1, 40, f, 44100, 0.5))
-    {
-        s = bibby_create(fillCb, &in, 1, 44100, 44100, 0.1f, 11050, 0);
-        bibby_seek(s, 44100.0 * 5);
-    }
+    explicit Deck(double f)
+        : in(sine(1, 40, f, 44100, 0.5)), s(bibby_create(fillCb, &in, 1, 44100, 44100, 0.1f, 11050, 0))
+    { bibby_seek(s, 44100.0 * 5); }
+    Deck(const Deck &) = delete;
+    Deck &operator=(const Deck &) = delete;
+    Deck(Deck &&) = delete;
+    Deck &operator=(Deck &&) = delete;
     ~Deck() { bibby_destroy(s); }
     // one 256 frame block per call, with the knobs given for that block
     void block(double speed, int lock, double st, int hold, double fst)
@@ -565,7 +655,7 @@ static void testDeck()
             double v = 1.5 * std::sin(i * 0.12);  // swings through 0 and negative speeds
             d.block(v, 1, 0, 0, 0);
         }
-        for (size_t i = 0; i < d.out.size(); i++) CHECK(std::isfinite(d.out[i]) && std::fabs(d.out[i]) < 1.5, "bad sample");
+        for (const float y : d.out) CHECK(std::isfinite(y) && std::fabs(y) < 1.5, "bad sample");
         worst = d.maxStep(256 * 40, d.out.size());
         CHECK(worst < 0.25, "scrub step %g", worst);
         for (int i = 0; i < 60; i++) d.block(1, 1, 0, 0, 0);
@@ -887,7 +977,8 @@ static void testRatesAudio()
         // and a pitch shift and a different output rate at the same time
         auto o2 = render(in, 1.0, std::pow(2, 7 / 12.0), (int)(2 * sr), 512, 0, sr);
         const double f2 = peakFreq(o2[0], (size_t)(sr / 2), fit(o2[0].size(), (size_t)(sr / 2)), sr);
-        CHECK(std::fabs(1200 * std::log2(f2 / (1000 * std::pow(2, 7 / 12.0)))) < 3, "rate %g: +7 st gives %g Hz", sr, f2);
+        CHECK(std::fabs(1200 * std::log2(f2 / (1000 * std::pow(2, 7 / 12.0)))) < 3, "rate %g: +7 st gives %g Hz", sr,
+              f2);
     }
 }
 
@@ -935,11 +1026,13 @@ static Input rateMix(double sr)
                 x += 0.02 * h * env(hb, 0.001, 0.04);
             }
         }
-        for (int h = 1; h <= 11; h++) x += 0.12 / h * std::sin(2 * M_PI * 55 * h * t + bassPh[h]) * env(t - 0.35, 0.01, 0.8);
+        for (int h = 1; h <= 11; h++)
+            x += 0.12 / h * std::sin(2 * M_PI * 55 * h * t + bassPh[h]) * env(t - 0.35, 0.01, 0.8);
         vib += 2 * M_PI * 220 * (1 + 0.01 * std::sin(2 * M_PI * 5.5 * t)) / sr;
         for (int h = 1; h < 30; h++) {
             const double fh = 220.0 * h;
-            const double g = std::exp(-std::pow((fh - 800) / 400, 2)) + 0.5 * std::exp(-std::pow((fh - 2500) / 600, 2)) + 0.03;
+            const double g =
+                std::exp(-std::pow((fh - 800) / 400, 2)) + 0.5 * std::exp(-std::pow((fh - 2500) / 600, 2)) + 0.03;
             x += 0.15 * g * std::sin(h * vib + voicePh[h]) * env(t - 1.0, 0.05, 1.5);
         }
         in.ch[0][i] = (float)(0.2 * x);
@@ -959,11 +1052,14 @@ static std::vector<std::vector<double>> bandLevels(const std::vector<float> &y, 
         for (int i = 0; i < L; i++) x[i] = y[c + i] * (float)(0.5 - 0.5 * std::cos(2 * M_PI * i / L));
         f.forward(x.data(), X.data(), Y.data());
         std::vector<double> row;
-        for (double lo = 50; lo < 9000; lo *= std::pow(2, 1 / 3.0)) {
+        const double third = std::pow(2, 1 / 3.0);
+        double lo = 50;
+        while (lo < 9000) {
             const int a = (int)(lo * L / sr), b = (int)(lo * std::pow(2, 1 / 3.0) * L / sr);
             double e = 1e-20;
             for (int k = a; k < std::max(b, a + 1); k++) e += (double)X[k] * X[k] + (double)Y[k] * Y[k];
             row.push_back(10 * std::log10(e / ((double)L * L)));
+            lo *= third;
         }
         out.push_back(row);
     }
@@ -988,7 +1084,10 @@ static double levelDistance(const std::vector<std::vector<double>> &A, const std
 
 static void testRateEquality()
 {
-    struct Case { const char *name; double tr, pitch; };
+    struct Case {
+        const char *name;
+        double tr, pitch;
+    };
     const Case cases[] = {{"1.5x", 1 / 1.5, 1.0}, {"3x", 1 / 3.0, 1.0}, {"+4 st", 1.0, std::pow(2, 4 / 12.0)}};
     for (const Case &k : cases) {
         auto levels = [&](double sr, float noise) {
@@ -1008,7 +1107,8 @@ static void testRateEquality()
         for (double sr : {96000.0, 192000.0, 384000.0}) {
             const double d = levelDistance(levels(sr, 0.f), ref);
             std::printf(", %g kHz %.3f dB", sr / 1000, d);
-            CHECK(d < 2 * floor + 0.05, "%s at %g Hz: %.3f dB from 48 kHz, input noise gives %.3f", k.name, sr, d, floor);
+            CHECK(d < 2 * floor + 0.05, "%s at %g Hz: %.3f dB from 48 kHz, input noise gives %.3f", k.name, sr, d,
+                  floor);
         }
         std::printf("\n");
     }
@@ -1088,7 +1188,8 @@ static void testSeekAndResync()
         double w = 0;
         for (size_t i = 256 * 20 + 1; i < out.size(); i++) w = std::max(w, (double)std::fabs(out[i] - out[i - 1]));
         CHECK(w < 1.6 * nat, "reversal click: step %g, the tone's own is %g", w, nat);
-        CHECK(std::fabs(bibby_get_position(s) - (44100 * 5 + 40 * 256 - 80 * 256)) < 4, "reverse position %g", bibby_get_position(s));
+        CHECK(std::fabs(bibby_get_position(s) - (44100 * 5 + 40 * 256 - 80 * 256)) < 4, "reverse position %g",
+              bibby_get_position(s));
         bibby_destroy(s);
     }
 
@@ -1109,10 +1210,12 @@ static void testSeekAndResync()
         bibby_get_stats(s, &st);
         bool ok = true;
         for (float v : out) ok = ok && std::isfinite(v) && std::fabs(v) < 1.6f;
-        std::printf("  tempo jump with drift_tol %d: %lld resyncs, final drift %.0f\n", tol, (long long)st.resyncs, st.drift);
+        std::printf("  tempo jump with drift_tol %d: %lld resyncs, final drift %.0f\n", tol, (long long)st.resyncs,
+                    st.drift);
         CHECK(ok, "drift_tol %d: bad samples", tol);
         CHECK(std::fabs(st.drift) <= (tol < 1000 ? tol : 11050), "drift_tol %d: drift %g not settled", tol, st.drift);
-        CHECK(tol > 1000 || st.resyncs >= 1 || std::fabs(st.drift) < 200, "drift_tol %d: neither a resync nor a small drift", tol);
+        CHECK(tol > 1000 || st.resyncs >= 1 || std::fabs(st.drift) < 200,
+              "drift_tol %d: neither a resync nor a small drift", tol);
         CHECK(tol < 1000 || st.resyncs == 0, "drift_tol %d: %lld resyncs", tol, (long long)st.resyncs);
         bibby_destroy(s);
     }
@@ -1130,11 +1233,12 @@ static void testSeekAndResync()
         bibby_stats st;
         st.struct_size = (int)sizeof st;
         bibby_get_stats(s, &st);
-        std::printf("  min_factor 0.5 at 4x: factor %.3f, drift %.0f, position %.0f (2x would be %.0f)\n", st.factor, st.drift,
-                    bibby_get_position(s), 2.0 * 256 * 400);
+        std::printf("  min_factor 0.5 at 4x: factor %.3f, drift %.0f, position %.0f (2x would be %.0f)\n", st.factor,
+                    st.drift, bibby_get_position(s), 2.0 * 256 * 400);
         CHECK(std::fabs(st.factor - 0.5) < 0.02, "min_factor 0.5: factor %g", st.factor);
         CHECK(std::fabs(st.drift) <= 4000, "min_factor 0.5: drift %g", st.drift);
-        CHECK(std::fabs(bibby_get_position(s) - 2.0 * 256 * 400) < 8000, "min_factor 0.5: position %g", bibby_get_position(s));
+        CHECK(std::fabs(bibby_get_position(s) - 2.0 * 256 * 400) < 8000, "min_factor 0.5: position %g",
+              bibby_get_position(s));
         bibby_destroy(s);
     }
 }
@@ -1172,6 +1276,7 @@ static void testMemory()
     {
         long pages = 0, rss = 0;
         if (FILE *f = std::fopen("/proc/self/statm", "r")) {
+            // NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion): the count is checked
             if (std::fscanf(f, "%ld %ld", &pages, &rss) != 2) pages = 0;
             std::fclose(f);
         }
@@ -1227,6 +1332,7 @@ int main()
     testFFT();
     testLevelAndNoAlloc();
     testBlockIndependence();
+    testLimiter();
     testFreeze();
     testReverse();
     testTiming();

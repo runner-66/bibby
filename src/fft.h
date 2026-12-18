@@ -24,8 +24,8 @@
 */
 
 #pragma once
-#include <cmath>
 #include "arena.h"
+#include <cmath>
 
 namespace bibby {
 
@@ -33,7 +33,7 @@ namespace bibby {
 constexpr double kPi = 3.14159265358979323846264338327950288;
 
 class RealFFT {
-public:
+  public:
     void init(int n)
     {
         n_ = n;
@@ -133,7 +133,7 @@ public:
         }
     }
 
-private:
+  private:
     // sg = -1 forward, +1 inverse (sign of the exponent)
     void butterflies(float sg)
     {

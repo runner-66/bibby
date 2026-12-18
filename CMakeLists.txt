@@ -65,7 +65,7 @@ function(bibby_engine tgt)
   bibby_flags(${tgt})
 endfunction()
 
-set(BIBBY_SOURCES src/api.cpp src/engine.cpp src/frontend.cpp src/grains.cpp src/lowband.cpp src/resampler.cpp)
+set(BIBBY_SOURCES src/api.cpp src/engine.cpp src/frontend.cpp src/grains.cpp src/limiter.cpp src/lowband.cpp src/resampler.cpp)
 
 add_library(bibby STATIC ${BIBBY_SOURCES})
 bibby_engine(bibby)

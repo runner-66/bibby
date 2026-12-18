@@ -38,7 +38,10 @@ uint16_t rd16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
 bool wavRead(const char *path, Audio &a)
 {
     FILE *f = std::fopen(path, "rb");
-    if (!f) { std::fprintf(stderr, "cannot open %s\n", path); return false; }
+    if (!f) {
+        std::fprintf(stderr, "cannot open %s\n", path);
+        return false;
+    }
     long size = -1;
     if (std::fseek(f, 0, SEEK_END) == 0) size = std::ftell(f);
     if (size < 0 || std::fseek(f, 0, SEEK_SET) != 0) {
@@ -49,7 +52,7 @@ bool wavRead(const char *path, Audio &a)
     std::vector<unsigned char> buf(size);
     bool ok = std::fread(buf.data(), 1, size, f) == (size_t)size;
     std::fclose(f);
-    if (!ok || size < 12 || std::memcmp(buf.data(), "RIFF", 4) || std::memcmp(buf.data() + 8, "WAVE", 4)) {
+    if (!ok || size < 12 || std::memcmp(buf.data(), "RIFF", 4) != 0 || std::memcmp(buf.data() + 8, "WAVE", 4) != 0) {
         std::fprintf(stderr, "%s: not a RIFF/WAVE file\n", path);
         return false;
     }
@@ -94,35 +97,62 @@ bool wavRead(const char *path, Audio &a)
     for (int64_t i = 0; i < a.frames; i++) {
         for (int c = 0; c < a.channels; c++) {
             const unsigned char *s = pcm + (i * a.channels + c) * bps;
-            float v;
+            float v = 0.f;
             if (fmt == 3 && bits == 32) std::memcpy(&v, s, 4);
             else if (bits == 16) v = (int16_t)rd16(s) / 32768.0f;
-            else if (bits == 24) v = (float)((int32_t)((uint32_t)s[0] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 24) >> 8) / 8388608.0f;
+            else if (bits == 24)
+                v = (float)((int32_t)((uint32_t)s[0] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 24) >> 8) /
+                    8388608.0f;
             else if (bits == 32) v = (int32_t)rd32(s) / 2147483648.0f;
-            else { std::fprintf(stderr, "unsupported bit depth %d\n", bits); return false; }
+            else {
+                std::fprintf(stderr, "unsupported bit depth %d\n", bits);
+                return false;
+            }
             a.data[c][i] = v;
         }
     }
     return true;
 }
 
-void wr32(FILE *f, uint32_t v) { std::fputc(v & 255, f); std::fputc(v >> 8 & 255, f); std::fputc(v >> 16 & 255, f); std::fputc(v >> 24, f); }
-void wr16(FILE *f, uint16_t v) { std::fputc(v & 255, f); std::fputc(v >> 8, f); }
+void wr32(FILE *f, uint32_t v)
+{
+    std::fputc(v & 255, f);
+    std::fputc(v >> 8 & 255, f);
+    std::fputc(v >> 16 & 255, f);
+    std::fputc(v >> 24, f);
+}
+void wr16(FILE *f, uint16_t v)
+{
+    std::fputc(v & 255, f);
+    std::fputc(v >> 8, f);
+}
 
 bool wavWrite(const char *path, const std::vector<std::vector<float>> &d, int channels, int rate, int64_t frames)
 {
     FILE *f = std::fopen(path, "wb");
-    if (!f) { std::fprintf(stderr, "cannot write %s\n", path); return false; }
+    if (!f) {
+        std::fprintf(stderr, "cannot write %s\n", path);
+        return false;
+    }
     if ((uint64_t)frames * channels * 4 > 0xFFFFFFFFull - 36) {
         std::fprintf(stderr, "%s: output is larger than a WAV file can hold\n", path);
         std::fclose(f);
         return false;
     }
     uint32_t datalen = (uint32_t)(frames * channels * 4);
-    std::fwrite("RIFF", 1, 4, f); wr32(f, 36 + datalen); std::fwrite("WAVE", 1, 4, f);
-    std::fwrite("fmt ", 1, 4, f); wr32(f, 16); wr16(f, 3); wr16(f, (uint16_t)channels);
-    wr32(f, (uint32_t)rate); wr32(f, (uint32_t)(rate * channels * 4)); wr16(f, (uint16_t)(channels * 4)); wr16(f, 32);
-    std::fwrite("data", 1, 4, f); wr32(f, datalen);
+    std::fwrite("RIFF", 1, 4, f);
+    wr32(f, 36 + datalen);
+    std::fwrite("WAVE", 1, 4, f);
+    std::fwrite("fmt ", 1, 4, f);
+    wr32(f, 16);
+    wr16(f, 3);
+    wr16(f, (uint16_t)channels);
+    wr32(f, (uint32_t)rate);
+    wr32(f, (uint32_t)(rate * channels * 4));
+    wr16(f, (uint16_t)(channels * 4));
+    wr16(f, 32);
+    std::fwrite("data", 1, 4, f);
+    wr32(f, datalen);
     for (int64_t i = 0; i < frames; i++)
         for (int c = 0; c < channels; c++) std::fwrite(&d[c][i], 4, 1, f);
     const bool bad = std::ferror(f) != 0;
@@ -158,30 +188,43 @@ void fillCb(void *user, int64_t pos, int frames, float **chans)
     }
 }
 
+// The whole string must be a number: "--stretch abc" is an error, not 0.
+bool parseNumber(const char *s, double &out)
+{
+    char *end = nullptr;
+    out = std::strtod(s, &end);
+    return end != s && *end == '\0' && std::isfinite(out);
+}
+
 void usage()
 {
     std::fprintf(stderr,
-        "usage: bibby_run <in.wav> <out.wav> [options]\n"
-        "  --stretch S          output length / input length (default 1)\n"
-        "  --pitch ST           pitch shift in semitones (default 0)\n"
-        "  --formant ST         enable the formant hold and move the formants by ST semitones against the source (0 keeps them)\n"
-        "  --formant-ratio F    pass F as the raw formant argument (envelope moves by pitch/F)\n"
-        "  --crisp A            0..1, how much of the highs is stretched as short grains (default 0)\n"
-        "  --out-rate HZ        output sample rate (default = input rate)\n"
-        "  --block N            frames per process call (default 512)\n"
-        "  --first-block N      frames in the first process call only\n"
-        "  --time-ratio R       raw time ratio (0 = freeze); --stretch then only sets the length\n"
-        "  --p6 F --p7 N --p8 N minFactor, driftTol, xfade (0.1, 0 = a quarter second, 0)\n"
-        "  --log FILE           log every fill call\n"
-        "  --positions FILE     write 'outFrame inputPos' after every block\n"
-        "  --dump-internals 1   print geometry after the first call\n");
+                 "usage: bibby_run <in.wav> <out.wav> [options]\n"
+                 "  --stretch S          output length / input length (default 1)\n"
+                 "  --pitch ST           pitch shift in semitones (default 0)\n"
+                 "  --formant ST         enable the formant hold and move the formants by ST semitones against the "
+                 "source (0 keeps them)\n"
+                 "  --formant-ratio F    pass F as the raw formant argument (envelope moves by pitch/F)\n"
+                 "  --crisp A            0..1, how much of the highs is stretched as short grains (default 0)\n"
+                 "  --out-rate HZ        output sample rate (default = input rate)\n"
+                 "  --limit C            output ceiling, linear, 0 = off (default 1). Keeps clipping the input had\n"
+                 "  --block N            frames per process call (default 512)\n"
+                 "  --first-block N      frames in the first process call only\n"
+                 "  --time-ratio R       raw time ratio (0 = freeze); --stretch then only sets the length\n"
+                 "  --p6 F --p7 N --p8 N minFactor, driftTol, xfade (0.1, 0 = a quarter second, 0)\n"
+                 "  --log FILE           log every fill call\n"
+                 "  --positions FILE     write 'outFrame inputPos' after every block\n"
+                 "  --dump-internals 1   print geometry after the first call\n");
 }
 
 }  // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) { usage(); return 2; }
+    if (argc < 3) {
+        usage();
+        return 2;
+    }
     const int a0 = 1;
     const char *inPath = argv[a0], *outPath = argv[a0 + 1];
     bool haveTR = false;
@@ -192,39 +235,72 @@ int main(int argc, char **argv)
     bool formantOn = false;
     double crisp = 0;
     float p6 = 0.1f;
+    double ceil = 1.0;
     const char *logPath = nullptr, *posPath = nullptr;
     for (int i = a0 + 2; i < argc; i += 2) {  // every option takes one value
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : nullptr;
-        if (!v) { usage(); return 2; }
-        if (!std::strcmp(a, "--stretch")) stretch = std::atof(v);
-        else if (!std::strcmp(a, "--pitch")) pitchSt = std::atof(v);
-        else if (!std::strcmp(a, "--formant")) { formantSt = std::atof(v); formantOn = true; }
-        else if (!std::strcmp(a, "--formant-ratio")) { formantRaw = std::atof(v); formantOn = true; }
-        else if (!std::strcmp(a, "--crisp")) crisp = std::atof(v);
-        else if (!std::strcmp(a, "--out-rate")) outRate = std::atof(v);
-        else if (!std::strcmp(a, "--block")) block = std::atoi(v);
-        else if (!std::strcmp(a, "--first-block")) firstBlock = std::atoi(v);
-        else if (!std::strcmp(a, "--time-ratio")) { trRaw = std::atof(v); haveTR = true; }
-        else if (!std::strcmp(a, "--dump-internals")) dump = std::atoi(v);
-        else if (!std::strcmp(a, "--p6")) p6 = (float)std::atof(v);
-        else if (!std::strcmp(a, "--p7")) p7 = std::atoi(v);
-        else if (!std::strcmp(a, "--p8")) p8 = std::atoi(v);
+        if (!v) {
+            usage();
+            return 2;
+        }
+        const bool isPath = !std::strcmp(a, "--log") || !std::strcmp(a, "--positions");
+        double x = 0;
+        if (!isPath && !parseNumber(v, x)) {
+            std::fprintf(stderr, "%s: not a number: %s\n", a, v);
+            return 2;
+        }
+        if (!std::strcmp(a, "--stretch")) stretch = x;
+        else if (!std::strcmp(a, "--pitch")) pitchSt = x;
+        else if (!std::strcmp(a, "--formant")) {
+            formantSt = x;
+            formantOn = true;
+        } else if (!std::strcmp(a, "--formant-ratio")) {
+            formantRaw = x;
+            formantOn = true;
+        } else if (!std::strcmp(a, "--crisp")) crisp = x;
+        else if (!std::strcmp(a, "--out-rate")) outRate = x;
+        else if (!std::strcmp(a, "--limit")) ceil = x;
+        else if (!std::strcmp(a, "--block")) block = (int)x;
+        else if (!std::strcmp(a, "--first-block")) firstBlock = (int)x;
+        else if (!std::strcmp(a, "--time-ratio")) {
+            trRaw = x;
+            haveTR = true;
+        } else if (!std::strcmp(a, "--dump-internals")) dump = (int)x;
+        else if (!std::strcmp(a, "--p6")) p6 = (float)x;
+        else if (!std::strcmp(a, "--p7")) p7 = (int)x;
+        else if (!std::strcmp(a, "--p8")) p8 = (int)x;
         else if (!std::strcmp(a, "--log")) logPath = v;
         else if (!std::strcmp(a, "--positions")) posPath = v;
-        else { usage(); return 2; }
+        else {
+            usage();
+            return 2;
+        }
     }
-    if (!(stretch > 0) || !std::isfinite(stretch) || block <= 0 || stretch > 1000) { std::fprintf(stderr, "bad --stretch or --block\n"); return 2; }
-    if (firstBlock > block) { std::fprintf(stderr, "--first-block must not exceed --block\n"); return 2; }
+    if (!(stretch > 0) || !std::isfinite(stretch) || block <= 0 || stretch > 1000) {
+        std::fprintf(stderr, "bad --stretch or --block\n");
+        return 2;
+    }
+    if (firstBlock > block) {
+        std::fprintf(stderr, "--first-block must not exceed --block\n");
+        return 2;
+    }
 
     Audio in;
     if (!wavRead(inPath, in)) return 1;
     if (outRate <= 0) outRate = in.rate;
 
     Provider prov{&in};
-    if (logPath && !(prov.log = std::fopen(logPath, "w"))) { std::fprintf(stderr, "cannot write %s\n", logPath); return 1; }
+    if (logPath) prov.log = std::fopen(logPath, "w");
+    if (logPath && !prov.log) {
+        std::fprintf(stderr, "cannot write %s\n", logPath);
+        return 1;
+    }
     bibby_source *src = bibby_create(fillCb, &prov, in.channels, in.rate, outRate, p6, p7, p8);
-    if (!src) { std::fprintf(stderr, "bibby_create failed\n"); return 1; }
+    if (!src) {
+        std::fprintf(stderr, "bibby_create failed\n");
+        return 1;
+    }
 
     double pitch = std::pow(2.0, pitchSt / 12.0);
     double timeRatio = haveTR ? trRaw : 1.0 / stretch;
@@ -232,6 +308,7 @@ int main(int argc, char **argv)
     double formant = !formantOn ? 1.0 : formantRaw > 0 ? formantRaw : pitch * std::pow(2.0, -formantSt / 12.0);
     bibby_set_ratios(src, timeRatio, pitch, formant);
     bibby_set_crisp(src, crisp);
+    bibby_set_limiter(src, ceil);
     bibby_seek(src, 0.0);
 
     int64_t target = (int64_t)std::ceil(in.frames * stretch * outRate / in.rate);
@@ -239,7 +316,10 @@ int main(int argc, char **argv)
     std::vector<std::vector<float>> out(in.channels, std::vector<float>(cap + block));
     std::vector<float *> ptrs(in.channels);
     FILE *pos = posPath ? std::fopen(posPath, "w") : nullptr;
-    if (posPath && !pos) { std::fprintf(stderr, "cannot write %s\n", posPath); return 1; }
+    if (posPath && !pos) {
+        std::fprintf(stderr, "cannot write %s\n", posPath);
+        return 1;
+    }
 
     int64_t done = 0;
     while (done < cap) {
@@ -271,7 +351,7 @@ int main(int argc, char **argv)
                  "provider: %lld calls, %lld frames, pos range [%lld, %lld]\n"
                  "engine: N=%d Ha=%d passes=%d r=%.4f resyncs=%lld\n",
                  stretch, pitchSt, (long long)in.frames, in.rate, (long long)done, outRate, (long long)prov.calls,
-                 (long long)prov.served, (long long)prov.minPos, (long long)prov.maxPos, st.fft_size,
-                 st.analysis_hop, st.passes, st.factor, (long long)st.resyncs);
+                 (long long)prov.served, (long long)prov.minPos, (long long)prov.maxPos, st.fft_size, st.analysis_hop,
+                 st.passes, st.factor, (long long)st.resyncs);
     return 0;
 }

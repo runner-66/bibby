@@ -44,6 +44,7 @@ void Source::feStart(int64_t pos)
     std::fill(kE, kE + kHistB, 0.f);
     std::fill(kMask.begin(), kMask.end(), 0);
     feWr = feRd = 0;
+    lim.scanReset();
     feValid = true;
 }
 
@@ -120,7 +121,7 @@ void Source::feWarp(float *xr, float *xi)
     const float *S = feS.data();
     for (int k = keep; k <= Hh; k++) {
         const double x = k * f;
-        float logSrc;
+        float logSrc = 0.f;
         if (x >= Hh) {
             logSrc = S[Hh];
         } else {
@@ -146,6 +147,7 @@ void Source::feIngest()
             if (!std::isfinite(x[i])) x[i] = 0.f;
     }
     fePos += dir * (int64_t)feH;
+    if (lim.wanted()) lim.scan(feIn);
     const bool warp = formantF != 1.0;
     if (crisp > 0 && !hpOn) {
         // Switched on mid-stream: the first half frame lacks its overlap partner.
@@ -197,6 +199,7 @@ void Source::feIngest()
             forwardTransform(chTmp.data());
             for (int c = 0; c < C; c++) hpFifo[c][j] = chTmp[c];
         }
+    if (lim.wanted()) lim.scanCommit(feWr, feFrames > 0);
     if (feFrames > 0) feWr += feH;
     feFrames++;
 }

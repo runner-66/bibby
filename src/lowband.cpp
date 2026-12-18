@@ -94,8 +94,7 @@ void Source::buildLowWindows(WinSet &w, int p, bool comp)
     w.lWpT.assign(T);
     float *oWa = w.lWa.data(), *oWa2 = w.lWa2.data(), *oWsT = w.lWsT.data(), *oWsLT = w.lWsLT.data(),
           *oWpT = w.lWpT.data();
-    for (int t = 0; t < lM; t++)
-        oWa[t] = (float)std::pow(0.53836 + 0.46164 * std::cos(kTwoPi * (t - lM / 2) / lM), p);
+    for (int t = 0; t < lM; t++) oWa[t] = (float)std::pow(0.53836 + 0.46164 * std::cos(kTwoPi * (t - lM / 2) / lM), p);
     // The short window spans N input samples like the main path's, scaled so a steady tone
     // has the same value in both spectra.
     auto shortWin = [&](double x) {
@@ -116,13 +115,13 @@ void Source::buildLowWindows(WinSet &w, int p, bool comp)
             // Below 0.75x the main path's compression window, on the short frame's span.
             // The plain one smoothed fast level changes away: a tremolo lost 1.6 dB at 0.5x.
             const double u = std::fabs(x) >= lM / 4 ? 0.0 : 0.5 + 0.5 * std::cos(kTwoPi * x / (lM / 2));
-            const double wsv = comp ? (x < 0 ? std::pow(u, 10) : std::pow(u, 3)) : 0.5 + 0.5 * std::cos(kPi * x / (lS + 1));
+            const double wsv =
+                comp ? (x < 0 ? std::pow(u, 10) : std::pow(u, 3)) : 0.5 + 0.5 * std::cos(kPi * x / (lS + 1));
             const double wl = std::pow(0.53836 + 0.46164 * std::cos(kTwoPi * x / lM), p), w2 = shortWin(x) * scale;
-            oWsT[f * W + t + lS] = (float)wsv;              // short part
-            oWsLT[f * W + t + lS] = (float)(wsv * w2 / wl); // long part
-            oWpT[f * W + t + lS] = (float)(wsv * w2);       // what either part adds per sample
+            oWsT[f * W + t + lS] = (float)wsv;               // short part
+            oWsLT[f * W + t + lS] = (float)(wsv * w2 / wl);  // long part
+            oWpT[f * W + t + lS] = (float)(wsv * w2);        // what either part adds per sample
         }
-
 }
 
 void Source::lowDecimateTo(int64_t mEnd)
@@ -217,7 +216,7 @@ void Source::kickScan()
         for (int i = 0; i < kBlk; i++) e += (double)x(b0 + i) * x(b0 + i);
         e /= kBlk;
         float before = 0.f;
-        for (int i = 0; i < kHistB; i++) before = std::max(before, kE[i]);
+        for (const float level : kE) before = std::max(before, level);
         kPeakE = std::max(e, kPeakE * 0.998);
         if (e > kThr * before && e > 1e-4 * kPeakE && e > 1e-10 && (double)b0 * lD - kLast > 0.06 * inRate) {
             float top = 0.f;
@@ -366,7 +365,7 @@ void Source::lowPhase()
         // a locked peak's phase belongs to the locked reading: free bins of its region
         // advance on their own
         lTh[k] = kPhase && kMask[P] && !kMask[k] ? (float)wrapPhase(lPhs[k] + lOmega[k] * HsL - lPh[k])
-                                                : lPeakTh[lRegion[k]];
+                                                 : lPeakTh[lRegion[k]];
     }
 }
 
@@ -378,8 +377,8 @@ void Source::lowPeaks()
     const float floorMag = top * 1e-5f;
     int n = 0;
     for (int j = 1; j < lNB - 1; j++)
-        if (m[j] > m[j - 1] && m[j] >= m[j + 1] && (j < 2 || m[j] >= m[j - 2]) &&
-            (j + 2 >= lNB || m[j] >= m[j + 2]) && m[j] > floorMag)
+        if (m[j] > m[j - 1] && m[j] >= m[j + 1] && (j < 2 || m[j] >= m[j - 2]) && (j + 2 >= lNB || m[j] >= m[j + 2]) &&
+            m[j] > floorMag)
             lPeaks[n++] = j;
     if (n == 0) lPeaks[n++] = (int)(std::max_element(m, m + lNB) - m);
     lNPeaks = n;
@@ -438,7 +437,7 @@ void Source::lowChoose()
 
 void Source::lowRotations()
 {
-    double gain2, rampK;
+    double gain2 = 1.0, rampK = 0.0;
     transientParams(gain2, rampK);
     const bool unity = noStretch();
     const double HsLf = lastHs / (double)lD;
