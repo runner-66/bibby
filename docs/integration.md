@@ -1,0 +1,79 @@
+# Using Bibby in the DJ app
+
+## One source per track or stem
+
+```c
+static void fill(void *user, int64_t pos, int frames, float **chans);  // your decoder's buffer
+
+bibby_source *s = bibby_create(fill, track, 2, 44100, deviceRate,
+                               0.1f /*minFactor*/, 0 /*driftTol: default*/, 0 /*xfade*/);
+bibby_seek(s, cuePoint);
+
+// in the audio callback
+bibby_set_deck(s, speed, pitchLock, pitchSemitones, formantHold, formantShift);
+bibby_set_crisp(s, crisp);
+bibby_process(s, out, frames);
+```
+
+## Memory
+
+One source is one block, allocated in `bibby_create` and freed in `bibby_destroy`. `bibby_memory_size`
+gives its size without creating it. The wasm build has a fixed 32 MB heap (`-sINITIAL_MEMORY` in
+`CMakeLists.txt`), which holds about 15 stereo sources at 44.1 kHz. Raise it if a page runs more.
+`bibby_create` returns NULL when the memory is not there. Create sources outside the audio callback.
+
+## Block sizes and rates
+
+At 44.1 to 96 kHz any block size works. At 192 kHz and above one internal step can take longer
+than a 256-frame block lasts, so use 1024 frames or more there. Leave `drift_tol` at 0 to get a
+quarter of a second at every rate. A fixed 11050 at 384 kHz is only 29 ms, and a tempo jump then
+resyncs.
+
+## Threads
+
+Calls on one source must never overlap. There are no locks or atomics inside. Have the UI write
+its knob values somewhere thread-safe, and read them in the audio callback just before
+`bibby_process`. Different sources are independent.
+
+`fill` runs on the audio thread. It must not block, allocate or touch the disk. Decode ahead into
+memory. A negative `frames` means read backwards.
+
+## Controls
+
+| argument | meaning |
+|---|---|
+| `speed` | signed playback rate from the tempo fader or platter. 0 holds, negative is reverse |
+| `pitch_lock` | 1: speed changes tempo only. 0: pitch follows speed like a record |
+| `pitch_semitones` | pitch knob, added on top |
+| `formant_hold` | 1: the spectral envelope stays with the source. 0: it follows the pitch |
+| `formant_shift_semitones` | formant knob, used only while `formant_hold` is 1 |
+| `bibby_set_crisp` | 0 to 1, sharper highs from grains. A slider fits better than a button |
+
+Formant hold is meant for vocal stems. Sparse tonal material pitched an octave or more under it
+comes out a few dB quieter (3 to 9 dB for a lone tone an octave up), so don't switch it on for
+every stem.
+
+## How soon a change is heard
+
+Bibby's own delay at 44.1 kHz, on top of the device's output buffer:
+
+| change | delay |
+|---|---|
+| platter reverse or stop | under 1 ms |
+| pitch knob, or speed with pitch lock off | about 4 ms |
+| speed with pitch lock on | about 45 ms |
+| formant knob or formant hold | 80 to 105 ms |
+
+The formant delay comes from the stage sitting ahead of the vocoder. It is short enough for a knob but not for a rhythmic on/off effect.
+
+## Things the app has to handle
+
+- **Standstill with pitch lock off.** Pitch is limited to three octaves either way. Below 1/8
+  speed the sound stays three octaves down, and at speed 0 Bibby holds it as a drone. A real
+  record goes silent. Fade the track out as the platter speed approaches zero.
+- **Standstill with pitch lock on.** Speed 0 holds the current sound. Mute it if a stopped deck
+  should be quiet.
+- **Position.** `bibby_get_position` is where the output should be. For a few seconds after a
+  large tempo jump the audio trails or leads it by a few milliseconds.
+- **Resyncs.** If the position error ever exceeds `drift_tol`, Bibby restarts at the right spot.
+  Pass a non-zero `xfade` (512 is reasonable) so such restarts and your own seeks fade.

@@ -1,0 +1,154 @@
+// The C API (bibby.h): creating a source in one block of memory, and the calls that forward to it.
+
+/*
+/  Copyright 2026 runner-66.
+/  Licensed under the Apache License, Version 2.0 (the "License");
+/  you may not use this file except in compliance with the License.
+/  You may obtain a copy of the License at
+/  
+/  http://www.apache.org/licenses/LICENSE-2.0
+/  
+/  Unless required by applicable law or agreed to in writing, software
+/  distributed under the License is distributed on an "AS IS" BASIS,
+/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+/  See the License for the specific language governing permissions and
+/  limitations under the License.
+*/
+
+#include "source.h"
+
+
+using bibby::Arena;
+using bibby::ArenaScope;
+using bibby::Source;
+
+struct bibby_source {
+    Source s;
+    void *block = nullptr;  // every buffer of s lives in here
+};
+
+namespace {
+
+void dummyFill(void *, int64_t, int, float **) {}
+
+// Build a source in `a`. Counting mode: only measure. Carving mode: use the block in `a`.
+bool buildSource(bibby_source *b, Arena &a, bibby_fill_fn fill, void *user, int channels, double in_rate,
+                 double out_rate, float min_factor, int drift_tol, int xfade)
+{
+    ArenaScope scope(&a);
+    return b->s.init(fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade) && !a.failed;
+}
+
+// Bytes a source needs, 0 if the arguments are bad
+size_t measure(bibby_fill_fn fill, void *user, int channels, double in_rate, double out_rate, float min_factor,
+               int drift_tol, int xfade)
+{
+    if (!(in_rate >= 8000 && in_rate <= 384000)) return 0;
+    Arena a;
+    a.counting = true;
+    // Every buffer aliases this one, so it must hold the largest single row, 4 N floats or so
+    a.scratchCap = (size_t)32 * bibby::fftSizeFor(in_rate) + 65536;
+    a.scratch = (char *)std::malloc(a.scratchCap);
+    bibby_source *probe = new (std::nothrow) bibby_source;
+    size_t need = 0;
+    if (a.scratch && probe && buildSource(probe, a, fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade))
+        need = a.used;
+    delete probe;
+    std::free(a.scratch);
+    return need;
+}
+
+}  // namespace
+
+extern "C" {
+
+bibby_source *bibby_create(bibby_fill_fn fill, void *user, int channels, double in_rate, double out_rate,
+                           float min_factor, int drift_tol, int xfade)
+{
+    const size_t need = measure(fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade);
+    if (!need) return nullptr;
+    Arena a;
+    a.base = (char *)std::malloc(need);
+    a.cap = need;
+    bibby_source *b = new (std::nothrow) bibby_source;
+    if (!a.base || !b || !buildSource(b, a, fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade)) {
+        delete b;
+        std::free(a.base);
+        return nullptr;
+    }
+    b->block = a.base;
+    return b;
+}
+
+size_t bibby_memory_size(int channels, double in_rate)
+{
+    return measure(dummyFill, nullptr, channels, in_rate, in_rate, 0.1f, 0, 0);
+}
+
+void bibby_destroy(bibby_source *s)
+{
+    if (!s) return;
+    void *block = s->block;
+    delete s;
+    std::free(block);
+}
+
+void bibby_set_ratios(bibby_source *s, double time_ratio, double pitch, double formant)
+{
+    if (!s) return;
+    s->s.setRatios(time_ratio, pitch, formant);
+}
+
+void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, double pitch_semitones,
+                    int formant_hold, double formant_shift_semitones)
+{
+    if (!s) return;
+    if (!std::isfinite(speed)) speed = 1;
+    if (!std::isfinite(pitch_semitones)) pitch_semitones = 0;
+    if (!std::isfinite(formant_shift_semitones)) formant_shift_semitones = 0;
+    // The engine limits the pitch to 3 octaves anyway. This keeps pow() finite.
+    pitch_semitones = std::clamp(pitch_semitones, -120.0, 120.0);
+    formant_shift_semitones = std::clamp(formant_shift_semitones, -120.0, 120.0);
+    // Locked: the pitch knob alone sets the pitch. Unlocked: the varispeed rate moves it too,
+    // like a record. The magnitude is used, so scrubbing backwards keeps the same mapping.
+    double pitch = std::pow(2.0, pitch_semitones / 12.0);
+    if (!pitch_lock) pitch *= std::max(std::fabs(speed), 1e-3);
+    // With the hold on the formant argument cancels the pitch, so the envelope stays where the
+    // source had it, shifted only by the knob. With it off the envelope follows the pitch.
+    double formant = formant_hold ? pitch * std::pow(2.0, -formant_shift_semitones / 12.0) : 1.0;
+    s->s.setRatios(speed, pitch, formant);
+}
+
+void bibby_set_crisp(bibby_source *s, double amount)
+{
+    if (!s) return;
+    s->s.crisp = amount > 0 ? std::min(amount, 1.0) : 0.0;  // NaN counts as off
+}
+
+double bibby_process(bibby_source *s, float **out, int n) { return s && out ? s->s.process(out, n) : 0.0; }
+double bibby_get_position(const bibby_source *s) { return s ? s->s.E : 0.0; }
+void bibby_seek(bibby_source *s, double pos) { if (s) s->s.seek(pos); }
+int bibby_latency(const bibby_source *s) { return s ? s->s.latency() : 0; }
+int bibby_fft_size(const bibby_source *s) { return s ? s->s.N : 0; }
+
+void bibby_get_stats(const bibby_source *s, bibby_stats *o)
+{
+    if (!s || !o) return;
+    const Source &x = s->s;
+    bibby_stats t;
+    std::memset(&t, 0, sizeof t);
+    t.struct_size = (int)sizeof t;
+    t.fft_size = x.N;
+    t.analysis_hop = x.Ha;
+    t.passes = x.passes;
+    t.factor = x.r;
+    t.drift = x.lastDrift;
+    t.frames = x.frameCount;
+    t.pulls = x.pulls;
+    t.resyncs = x.resyncs;
+    t.stalls = x.stalls;
+    const size_t n = o->struct_size > 0 ? std::min((size_t)o->struct_size, sizeof t) : sizeof t;
+    std::memcpy(o, &t, n);
+}
+
+}  // extern "C"

@@ -1,0 +1,161 @@
+// Memory for one source, in one block.
+//
+// bibby_create works out how much memory a source needs by running init once in counting mode,
+// allocates exactly that with a non-throwing malloc, and runs init again carving every buffer
+// out of the block. So allocation failure is a NULL return in every build, with or without
+// exceptions, and a host can ask for the size up front (bibby_memory_size).
+//
+// Vec and Vec2 are the buffers the engine uses. While an Arena is current (see ArenaScope) they
+// take their memory from it. Without one (the FFT in the unit tests) they use malloc.
+
+/*
+/  Copyright 2026 runner-66.
+/  Licensed under the Apache License, Version 2.0 (the "License");
+/  you may not use this file except in compliance with the License.
+/  You may obtain a copy of the License at
+/  
+/  http://www.apache.org/licenses/LICENSE-2.0
+/  
+/  Unless required by applicable law or agreed to in writing, software
+/  distributed under the License is distributed on an "AS IS" BASIS,
+/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+/  See the License for the specific language governing permissions and
+/  limitations under the License.
+*/
+
+#pragma once
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+#include <utility>
+
+namespace bibby {
+
+struct Arena {
+    char *base = nullptr;     // carving mode: the block
+    size_t cap = 0, used = 0;
+    char *scratch = nullptr;  // counting mode: every buffer aliases this, nothing is stored in it
+    size_t scratchCap = 0;
+    bool counting = false;
+    bool failed = false;      // a buffer did not fit
+
+    // aliasBytes: in counting mode, how much of the buffer is ever touched (all rows of a Vec2 share one)
+    void *take(size_t bytes, size_t aliasBytes)
+    {
+        used = (used + 63) & ~(size_t)63;  // cache line aligned
+        const size_t at = used;
+        used += bytes;
+        if (counting) {
+            if (aliasBytes > scratchCap) failed = true;
+            return scratch;
+        }
+        if (used > cap) {
+            failed = true;
+            return base;
+        }
+        return base + at;
+    }
+};
+
+inline thread_local Arena *g_arena = nullptr;
+
+struct ArenaScope {
+    Arena *prev;
+    explicit ArenaScope(Arena *a) : prev(g_arena) { g_arena = a; }
+    ~ArenaScope() { g_arena = prev; }
+};
+
+// A fixed size buffer. assign() sizes it once, in init.
+template <class T>
+class Vec {
+public:
+    Vec() = default;
+    Vec(const Vec &) = delete;
+    Vec &operator=(const Vec &) = delete;
+    ~Vec()
+    {
+        if (heap_) std::free(p_);
+    }
+    void assign(size_t n, T v = T(), size_t aliased = (size_t)-1)
+    {
+        if (!p_ || n > n_) {
+            if (heap_) std::free(p_);
+            take(n, std::min(n, aliased));
+        }
+        n_ = n;
+        if (!g_arena || !g_arena->counting) std::fill(p_, p_ + n, v);
+    }
+    void resize(size_t n) { assign(n); }
+    void swap(Vec &o)
+    {
+        std::swap(p_, o.p_);
+        std::swap(n_, o.n_);
+        std::swap(heap_, o.heap_);
+    }
+    T *data() { return p_; }
+    const T *data() const { return p_; }
+    size_t size() const { return n_; }
+    T *begin() { return p_; }
+    T *end() { return p_ + n_; }
+    const T *begin() const { return p_; }
+    const T *end() const { return p_ + n_; }
+    T &operator[](size_t i) { return p_[i]; }
+    const T &operator[](size_t i) const { return p_[i]; }
+
+private:
+    void take(size_t n, size_t aliased)
+    {
+        if (g_arena) {
+            p_ = (T *)g_arena->take(n * sizeof(T), aliased * sizeof(T));
+            heap_ = false;
+        } else {
+            p_ = (T *)std::malloc(std::max<size_t>(n, 1) * sizeof(T));
+            heap_ = true;
+            if (!p_) std::abort();  // only reached outside the engine (unit tests)
+        }
+    }
+    T *p_ = nullptr;
+    size_t n_ = 0;
+    bool heap_ = false;
+};
+
+template <class T>
+struct Row {
+    T *p;
+    size_t n;
+    T *data() const { return p; }
+    size_t size() const { return n; }
+    T *begin() const { return p; }
+    T *end() const { return p + n; }
+    T &operator[](size_t i) const { return p[i]; }
+};
+
+// rows x cols buffers, each row contiguous
+template <class T>
+class Vec2 {
+public:
+    void assign(size_t rows, size_t cols, T v = T())
+    {
+        // Counting mode: all rows alias the first one, so the scratch only has to hold one row
+        buf_.assign(rows * cols, v, cols);
+        rows_ = rows;
+        cols_ = cols;
+        stride_ = g_arena && g_arena->counting ? 0 : cols;
+    }
+    Row<T> operator[](size_t r) { return Row<T>{buf_.data() + r * stride_, cols_}; }
+    Row<const T> operator[](size_t r) const { return Row<const T>{buf_.data() + r * stride_, cols_}; }
+    size_t size() const { return rows_; }
+    void swap(Vec2 &o)
+    {
+        buf_.swap(o.buf_);
+        std::swap(rows_, o.rows_);
+        std::swap(cols_, o.cols_);
+        std::swap(stride_, o.stride_);
+    }
+
+private:
+    Vec<T> buf_;
+    size_t rows_ = 0, cols_ = 0, stride_ = 0;
+};
+
+}  // namespace bibby

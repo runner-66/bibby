@@ -1,0 +1,1003 @@
+// The vocoder core: configuration, geometry and windows, the analysis and synthesis units, the
+// scheduler that spreads them over process calls, and position control.
+
+/*
+/  Copyright 2026 runner-66.
+/  Licensed under the Apache License, Version 2.0 (the "License");
+/  you may not use this file except in compliance with the License.
+/  You may obtain a copy of the License at
+/  
+/  http://www.apache.org/licenses/LICENSE-2.0
+/  
+/  Unless required by applicable law or agreed to in writing, software
+/  distributed under the License is distributed on an "AS IS" BASIS,
+/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+/  See the License for the specific language governing permissions and
+/  limitations under the License.
+*/
+
+#include "source.h"
+
+namespace bibby {
+
+bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF,
+          int dTol, int xf)
+{
+    if (!f || channels < 1 || channels > 48 || !(inR >= 8000 && inR <= 384000) ||
+        !(outR >= 1000 && outR <= 768000))
+        return false;
+    // The resampler steps at most kMaxQ input samples per output sample either way.
+    if (inR / outR > kMaxQ || outR / inR > kMaxQ) return false;
+    fill = f;
+    user = u;
+    C = channels;
+    inRate = inR;
+    outRate = outR;
+    rateRatio = inR / outR;
+    // Not finite or not positive: the default. Capped so that minFactor * pitch stays under kMaxFactor.
+minFactor = std::isfinite(minF) && minF > 0 ? std::min(minF, 1.0f) : 0.1f;
+    // Default: a quarter of a second of input (11050 at 44.1 kHz), so it means the same at every rate
+    driftTol = dTol > 0 ? dTol : (int)std::lround(11050.0 * inR / 44100.0);
+    N = fftSizeFor(inR);
+    H2 = N / 2;
+    NB = N / 2 + 1;
+    xfade = std::clamp(xf, 0, N);
+
+    fft.init(N);
+    ramp.resize(N);
+    for (int i = 0; i < N; i++) ramp[i] = (float)(2.0 * i / N - 1.0);  // 7.2 time ramp
+    frame.assign(C, N);
+    Xr.assign(C, NB);
+    held.assign(C, NB);
+    Xi.assign(C, NB);
+    Rr.assign(NB, 0.f);
+    Ri.assign(NB, 0.f);
+    for (auto *vec : {&mag, &ph, &phPrev, &fbin, &omega, &phs, &rotc, &rots, &peakTheta})
+        vec->assign(NB, 0.f);
+    histCap = N / (4 * (N / 64)) + 2;  // L <= N/(4*Ha)+1 with Ha >= N/64
+    hist.assign(histCap, NB);
+    fIdx.assign(NB, 0);
+    for (int i = 0; i < 2; i++) {
+        bandWin[i].assign(N, 0.f);
+        bandWinP[i] = 0;
+    }
+    nearPeak.assign(N / 2, 0);
+    cand.assign(NB, 0);
+    rid.assign(NB, 0);
+    peakRid.assign(NB + 1, 0);
+    state.assign(NB, 0);
+    prevState.assign(NB, 0);
+    peaks.assign(NB, 0);
+    region.assign(NB, 0);
+    rEnew.assign(NB + 1, 0);
+    rEold.assign(NB + 1, 0);
+    rFlux.assign(NB + 1, 0);
+    rCnum.assign(NB + 1, 0);
+    rState.assign(NB + 1, 0);
+
+    olaMask = 2 * N - 1;
+    ola.assign(C, 2 * N);
+    olaW.assign(2 * N, 0.f);
+    sinc = &sincTable();
+    int64_t F = nextPow2(2 * N + (int64_t)(kChunk * kMaxQ) + 4 * kZeros * (int)kMaxQ + 64);
+    fifoMask = F - 1;
+    fifo.assign(C, F);
+    pullBuf.assign(C, N);
+    pullPtr.assign(C, nullptr);
+    chTmp.assign(C, 0.f);
+
+    feM = N / 4;
+    feH = feM / 2;
+    feK = std::min(feM / 4, (int)std::floor(kLifter44k * inR / 44100.0));
+    feK = std::max(feK, 2);
+    feFft.init(feM);
+    feWin.resize(feM);
+    for (int i = 0; i < feM; i++) feWin[i] = (float)std::sin(kPi * i / feM);
+    feLift.assign(feK, 0.f);
+    setLifter(feK);
+    fePk.assign(feM / 2 + 1, 0);
+    feBuf.assign(C, feM);
+    feAcc.assign(C, feH);
+    feIn.assign(C, feH);
+    int64_t F2 = nextPow2(4 * (int64_t)N);
+    feMask = F2 - 1;
+    feFifo.assign(C, F2);
+    feT.assign(feM, 0.f);
+    feT2.assign(feM, 0.f);
+    feXr.assign(feM / 2 + 1, 0.f);
+    feXi.assign(feM / 2 + 1, 0.f);
+    feA.assign(feM / 2 + 1, 0.f);
+    feS.assign(feM / 2 + 1, 0.f);
+    feEnv.assign(feM / 2 + 1, 0.f);
+    feCr.assign(feM / 2 + 1, 0.f);
+    feCi.assign(feM / 2 + 1, 0.f);
+    feU.assign(feM, 0.f);
+
+    hpCut = (int)std::floor(feM * kGrainFromHz / inR);
+    hpRamp = std::min(hpCut, 8);  // bins of the short FFT, about 340 Hz
+    hpAcc.assign(C, feH);
+    hpFifo.assign(C, feMask + 1);
+    hpMono.assign(feMask + 1, 0.f);
+    gL = N / 8;
+    marks.assign(kMarks, 0.0);
+    gFft.init(2 * gL);
+    gA.assign(2 * gL, 0.f);
+    gB.assign(2 * gL, 0.f);
+    for (auto *vec : {&gAr, &gAi, &gBr, &gBi}) vec->assign(gL + 1, 0.f);
+    gFade.resize(kFade + 1);
+    for (int i = 0; i <= kFade; i++) gFade[i] = (float)std::pow(std::sin(kPi / 2 * i / kFade), 3);
+    gOut.assign(C, 2 * N);
+    hbOla.assign(C, 2 * N);
+    hbW.assign(2 * N, 0.f);
+    rCen.assign(NB + 1, 0.0);
+    hbMask.assign(NB, 0);
+    lowInit();
+    for (int p = 3; p <= 4; p++)
+        for (int comp = 0; comp < 2; comp++) buildWindows(winSets[p - 3][comp], p, comp != 0);
+    tailCap = 2 * N + 4 * kZeros * (int)kMaxQ;
+    tail.assign(C, tailCap);
+    tail2.assign(C, tailCap);
+    yBufR.assign(NB, 0.f);
+    yBufI.assign(NB, 0.f);
+    tOut.assign(N, 0.f);
+    tmp.assign(N + 2, 0.f);
+    tmp2.assign(N + 2, 0.f);
+
+    setRatios(1.0, 1.0);
+    seek(0.0);
+    return true;
+}
+
+void Source::setRatios(double tr, double p, double formant)
+{
+    formantF = (std::isfinite(formant) && formant > 0) ? std::clamp(formant, 1.0 / 16, 16.0) : 1.0;
+    if (!(p > 0) || !std::isfinite(p)) p = 1;
+    if (!std::isfinite(tr)) tr = 1;
+    tr = std::clamp(tr, -kMaxSpeed, kMaxSpeed);
+    double qq = p * rateRatio;
+    if (qq > kMaxQ) p = kMaxQ / rateRatio;
+    if (qq < 1.0 / kMaxQ) p = 1.0 / (kMaxQ * rateRatio);
+    int newDir = tr < 0 ? -1 : 1;
+    bool newFreeze = tr == 0.0;
+    // reversing direction restarts the stream where the output is
+    if (primed && !newFreeze && newDir != dir) resyncPending = true;
+    if (primed || oNow) {
+        eBase = E;
+        oBase = oNow;
+    }
+    // Vocoder output already queued ahead of the play point now plays at the new pitch,
+    // so it takes a different time to drain. Move the expected position with it, so a
+    // pitch jump is not mistaken for drift (which would bend the tempo or resync).
+    // Tempo changes are left to the drift controller, by design.
+    if (primed && !resyncPending && newDir == dir && !freeze && !newFreeze) {
+        double queued = (double)(sCur - resPos);
+        double qNew = p * rateRatio;
+        double vNew = std::fabs(tr) * rateRatio;
+        if (queued > 0 && qNew != q) eBase += dir * queued * std::min(v, vNew) * (1.0 / q - 1.0 / qNew);
+    }
+    timeRatio = tr;
+    pitch = p;
+    freeze = newFreeze;
+    if (!newFreeze) dir = newDir;
+    v = std::fabs(tr) * rateRatio;
+    q = p * rateRatio;
+    // pitch-up drops everything that would land above Nyquist, a brick wall
+    // Crossover of the grain path, from the tempo alone
+    const double st = 1.0 / std::max(std::fabs(tr), 1e-12);
+    double fx = st <= 2.0 ? kGrainFromHz : kGrainFromHz * std::pow(std::min(st, 100.0) - 1.0, 3);
+    bandBinRatio = (int)std::min<double>(bandTop(), std::ceil(N * fx / inRate));
+    cutBin = q > 1.0 ? (int)std::floor((NB - 1) / q) : NB - 1;
+}
+
+void Source::seek(double pos)
+{
+    if (!std::isfinite(pos)) return;
+    pos = std::clamp(pos, -kMaxPos, kMaxPos);
+    // Keep the old stream's unread output for the crossfade.
+    captureTail(xfade);
+    E = eBase = pos;
+    oNow = oBase = 0;
+    primed = false;
+    resyncPending = false;
+}
+
+int Source::hopIndex(double r)
+{
+    if (r <= 2.2) return 0;
+    if (r <= 3.2) return 1;
+    if (r <= 5.2) return 2;
+    if (r <= 6.0) return 3;
+    return 4;  // multi-pass
+}
+
+void Source::chooseGeometry(double rNew)
+{
+    static const double bounds[4] = {2.2, 3.2, 5.2, 6.0};
+    int prevIdx = Ha == 0 ? -1 : (passes > 1 ? 4 : (Ha == N / 8 ? 0 : Ha == N / 16 ? 1 : Ha == N / 32 ? 2 : 3));
+    int idx = hopIndex(rNew);
+    if (prevIdx >= 0 && idx != prevIdx && std::abs(idx - prevIdx) == 1) {
+        double b = bounds[std::min(idx, prevIdx)];
+        if (std::fabs(rNew - b) <= 0.01 * b) idx = prevIdx;  // hysteresis
+    }
+    int k = 1;
+    if (idx == 4) {
+        k = std::max(2, (int)std::ceil(rNew / 4.0 - 1e-12));
+        if (passes > 1 && k != passes && std::abs(k - passes) == 1) {
+            double b = 4.0 * std::min(k, passes);
+            if (std::fabs(rNew - b) <= 0.01 * b) k = passes;
+        }
+    }
+    static const int div[5] = {8, 16, 32, 64, 32};
+    int newHa = N / div[idx];
+    if (newHa != Ha || k != passes) {
+        Ha = newHa;
+        passes = k;
+    }
+    bypassPeaks = passes >= 7;
+}
+
+void Source::updateWindows(double rw, bool frozen)
+{
+    // analysis power: 3 if r >= 1.5, else 4 (small hysteresis); freeze uses 3
+    int p = winPow;
+    if (frozen) p = 3;
+    else if (!winValid) p = rw >= 1.5 ? 3 : 4;
+    else if (winPow == 4 && rw >= 1.5) p = 3;
+    else if (winPow == 3 && rw < 1.5 * 0.995) p = 4;
+    // compression window below 0.75, with hysteresis so the drift nudge cannot
+    // flip it back and forth at exactly 0.75
+    bool comp;
+    if (frozen) comp = false;
+    else if (!winValid) comp = rw < 0.75;
+    else comp = winCompress ? rw < 0.75 : rw < 0.75 * 0.995;
+    if (winValid && p == winPow && comp == winCompress) return;
+    winPow = p;
+    winCompress = comp;
+    winValid = true;
+    const WinSet &w = winSets[p - 3][comp];
+    auto view = [](const Vec<float> &t) { return Row<const float>{t.data(), t.size()}; };
+    wa = view(w.wa);
+    ws = view(w.ws);
+    prod = view(w.prod);
+    cumWa = view(w.cumWa);
+    sumProd = w.sumProd;
+    winSum2 = w.winSum2;
+    lWa = view(w.lWa);
+    lWa2 = view(w.lWa2);
+    lWsT = view(w.lWsT);
+    lWsLT = view(w.lWsLT);
+    lWpT = view(w.lWpT);
+}
+
+void Source::buildWindows(WinSet &w, int p, bool comp)
+{
+    w.wa.assign(N);
+    w.ws.assign(N);
+    w.prod.assign(N);
+    w.cumWa.assign(H2 + 1);
+    for (int i = 0; i < N; i++) {
+        double h = 0.53836 - 0.46164 * std::cos(kTwoPi * i / (N - 1));
+        w.wa[i] = (float)std::pow(h, p);
+    }
+    if (!comp) {
+        std::copy(w.wa.begin(), w.wa.end(), w.ws.begin());
+    } else {
+        for (int i = 0; i < N; i++) {
+            double u = 0.5 - 0.5 * std::cos(kTwoPi * i / N);
+            double v2 = i < H2 ? std::pow(u, 10) : std::pow(u, 3);
+            w.ws[i] = (float)(v2 < 1e-20 ? 0.0 : v2);
+        }
+    }
+    double sum = 0;
+    for (int i = 0; i < N; i++) {
+        w.prod[i] = w.wa[i] * w.ws[i];
+        sum += w.prod[i];
+    }
+    w.sumProd = sum;
+    double c = 0;
+    for (int j = 0; j < H2; j++) {
+        w.cumWa[j] = (float)c;
+        c += w.wa[H2 + j];
+    }
+    w.cumWa[H2] = (float)c;
+    w.winSum2 = c;
+    buildLowWindows(w, p, comp);
+}
+
+void Source::rotate(int n, const float *__restrict base, float *__restrict phsOut, float *__restrict rc,
+            float *__restrict rs, float *__restrict thOut)
+{
+    const double *__restrict th = rotTh.data();
+    const float *__restrict g = rotG.data();
+    for (int k = 0; k < n; k++) {
+        double sn, cs;
+        sinCos(th[k], sn, cs);
+        phsOut[k] = (float)wrapPhase(base[k] + th[k]);
+        rc[k] = (float)(cs * g[k]);
+        rs[k] = (float)(sn * g[k]);
+    }
+    if (thOut)
+        for (int k = 0; k < n; k++) thOut[k] = (float)th[k];
+}
+
+void Source::transientParams(double &gain2, double &rampK) const
+{
+    const double S1 = cumWa[std::min(H2, lastHs)];
+    // With no stretch there is no pre-echo to suppress and nothing to make up for: an onset
+    // keeps its place in every frame. At 1x the input is returned unchanged, and
+    // silencing or boosting bins here would dent every drum hit.
+    gain2 = noStretch() ? 1.0 : S1 > 0 ? std::min(4.0, winSum2 / S1) : 1.0;
+    // The window fades an onset that falls off the frame centre. The gain makes up for it, up to
+    // 1.5 times. Attacks between 1 and 5 kHz came out 0.3 to 0.6 dB short without it, and kicks sounded softer.
+    if (!noStretch()) gain2 *= std::min(1.5, (double)prod[H2] / std::max(1e-12f, prod[std::clamp(H2 + onsetD, 0, N - 1)]));
+    rampK = kTwoPi * onsetD * (1.0 - rPrev) / N;
+}
+
+void Source::prime()
+{
+    feValid = false;
+    // Fresh stream at E: frame 0 is centred on round(E), first half zeros.
+    int64_t p0 = (int64_t)std::llround(E);
+    for (int c = 0; c < C; c++) {
+        std::fill(frame[c].begin(), frame[c].end(), 0.f);
+        std::fill(ola[c].begin(), ola[c].end(), 0.f);
+        std::fill(hbOla[c].begin(), hbOla[c].end(), 0.f);
+        std::fill(gOut[c].begin(), gOut[c].end(), 0.f);
+    }
+    std::fill(olaW.begin(), olaW.end(), 0.f);
+    std::fill(hbW.begin(), hbW.end(), 0.f);
+    for (int c = 0; c < C; c++) {
+        std::fill(lOla[c].begin(), lOla[c].end(), 0.f);
+        std::fill(lFin[c].begin(), lFin[c].end(), 0.f);
+    }
+    std::fill(lOlaW.begin(), lOlaW.end(), 0.f);
+    std::fill(lPhs.begin(), lPhs.end(), 0.f);
+    std::fill(lPhPrev.begin(), lPhPrev.end(), 0.f);
+    lFinNext = -64;
+    bandOn = bandWas = false;
+    gW = 0.0;
+    gFadeIn = 0.0;
+    if (freeze) {
+        // A frozen start holds the sound around E, so it needs real input on both sides
+        // of the frame centre, not the usual silent first half. Frame 0 is centred one
+        // hop (N/8, the freeze hop) before E. The warm-up hop in unitBegin then centres
+        // frame 1 on E and gives every bin a frequency estimate.
+        const int64_t c0 = p0 - dir * (int64_t)(N / 8);
+        pullEngine(c0 - dir * (int64_t)H2, N);
+        for (int c = 0; c < C; c++) std::memcpy(frame[c].data(), pullBuf[c].data(), sizeof(float) * N);
+        readPos = c0 + dir * (int64_t)H2;
+        aCur = (double)c0;
+    } else {
+        pullEngine(p0, H2);
+        for (int c = 0; c < C; c++) std::memcpy(frame[c].data() + H2, pullBuf[c].data(), sizeof(float) * H2);
+        readPos = p0 + dir * (int64_t)H2;
+        aCur = (double)p0;
+    }
+    sCur = H2;
+    hsAcc = 0;
+    emitted = 0;
+    resPos = H2;  // output starts exactly at frame 0's centre, no discard needed
+    frameCount = 0;
+    histCount = 0;
+    histHead = 0;
+    for (size_t i = 0; i < hist.size(); i++) std::fill(hist[i].begin(), hist[i].end(), 0.f);
+    onsetD = 0;
+    pass = 0;
+    credit = 0;
+    std::fill(prevState.begin(), prevState.end(), 0);
+    for (size_t c = 0; c < held.size(); c++) std::fill(held[c].begin(), held[c].end(), 0.f);
+    for (size_t c = 0; c < lHeld.size(); c++) std::fill(lHeld[c].begin(), lHeld[c].end(), 0.f);
+    std::fill(phs.begin(), phs.end(), 0.f);
+    std::fill(phPrev.begin(), phPrev.end(), 0.f);
+    Ha = 0;
+    passes = 1;
+    winValid = false;
+    double r0 = freeze ? 1.0 : q / std::max(v, 1e-9);
+    r0 = clampFactor(r0);
+    r = rPrev = rFrame = r0;
+    chooseGeometry(r);
+    updateWindows(r, freeze);
+    hsNom = Ha * r / passes;
+    lastHs = 0;
+    primed = true;
+    // the prime frame is analysed now; BEGIN for frame 0 is already done
+    unit = U_ANA;
+    unitCh = 0;
+    frameAnalysed = false;
+    olaGain = hsNom / sumProd;
+}
+
+double Source::clampFactor(double rr) const
+{
+    return std::clamp(rr, minStretch(), kMaxFactor);
+}
+
+void Source::unitBegin()
+{
+    double dist;  // input distance from the previous virtual frame
+    double rNew = r;
+    frameAnalysed = false;
+    if (freeze && frameCount < 2) {
+        // Freeze needs a frequency estimate per bin, which takes two analysed frames.
+        // Right after a prime there is only one, so read one more hop first. Without
+        // this every bin sits at its centre frequency and the frozen sound pulses.
+        if (pass != 0) aCur += dir * (Ha / (double)passes) * (passes - pass);
+        pass = 0;
+        passes = 1;
+        updateWindows(r, true);
+        pullEngine(readPos, Ha);
+        readPos += dir * (int64_t)Ha;
+        for (int c = 0; c < C; c++) {
+            float *fr = frame[c].data();
+            std::memmove(fr, fr + Ha, sizeof(float) * (N - Ha));
+            std::memcpy(fr + N - Ha, pullBuf[c].data(), sizeof(float) * Ha);
+        }
+        aCur += dir * (double)Ha;
+        hsNom = N / 8.0;
+        olaGain = hsNom / sumProd;
+        advance(N / 8);
+        lastHs = N / 8;
+        unit = U_ANA;
+        unitCh = 0;
+        return;
+    }
+    if (freeze) {
+        // Skipped multi-pass frames still count as consumed input.
+        if (pass != 0) aCur += dir * (Ha / (double)passes) * (passes - pass);
+        pass = 0;
+        passes = 1;
+        dist = 0;
+        updateWindows(r, true);
+        hsNom = N / 8.0;
+        olaGain = hsNom / sumProd;
+        int Hs = N / 8;
+        advance(Hs);
+        lastHs = Hs;
+        unit = U_PHASE;
+        return;
+    }
+    if (pass == 0) {
+        // ---- position control, once per hop ----
+        double eFrame = eBase + dir * v * ((double)(oNow - oBase) + (sCur - resPos) / q);
+        double drift = dir * (aCur - eFrame);
+        lastDrift = drift;
+        double r0 = q / std::max(v, 1e-12);
+        double rMin = minStretch();
+        bool clamped = r0 < rMin || r0 > kMaxFactor;
+        if (clamped) {
+            rNew = r0 < rMin ? rMin : kMaxFactor;
+            if (std::fabs(drift) > driftTol / 4.0) {
+                E += dir * drift;  // follow the core instead of carrying the error
+                eBase = E;
+                oBase = oNow;
+                drift = 0;
+            }
+        } else {
+            double ad = std::fabs(drift);
+            if (ad > driftTol && resyncsThisCall < 2) {
+                resyncPending = true;
+                return;
+            }
+            if (ad > driftTol) {
+                // Resyncing again in the same call would not help (positions out of
+                // range for the input, for example). Follow the core instead.
+                E += dir * drift;
+                eBase = E;
+                oBase = oNow;
+                ad = 0;
+                drift = 0;
+            }
+            // The nudge grows with the drift up to one frame (4096 samples at 44.1 kHz).
+            double D = std::max<double>(N, (double)nextPow2((int64_t)std::ceil(ad)));
+            // The nudge is added to the stretch factor: a core that is ahead
+            // gets a larger factor and slows down.
+            double sf = 1.0 / std::max(v, 1e-12);
+            double nudge = 0.1 * std::min(ad / D, sf);
+            rNew = clampFactor(q * (sf + (drift > 0 ? nudge : -nudge)));
+        }
+        rPrev = rFrame;
+        r = rNew;
+        rFrame = rNew;
+        chooseGeometry(r);
+        updateWindows(r, false);
+        // ---- input ----
+        pullEngine(readPos, Ha);
+        readPos += dir * (int64_t)Ha;
+        for (int c = 0; c < C; c++) {
+            float *fr = frame[c].data();
+            std::memmove(fr, fr + Ha, sizeof(float) * (N - Ha));
+            std::memcpy(fr + N - Ha, pullBuf[c].data(), sizeof(float) * Ha);
+        }
+        dist = Ha / (double)passes;
+    } else {
+        dist = Ha / (double)passes;
+    }
+    aCur += dir * dist;
+    hsNom = dist * r;
+    hsAcc += hsNom;
+    int Hs = (int)std::floor(hsAcc);
+    if (Hs < 1) Hs = 1;
+    hsAcc -= Hs;
+    olaGain = hsNom / sumProd;
+    advance(Hs);
+    lastHs = Hs;
+    unit = pass == 0 ? U_ANA : U_PHASE;
+    unitCh = 0;
+}
+
+void Source::advance(int Hs)
+{
+    sCur += Hs;
+    emitUpTo(sCur - H2);
+}
+
+void Source::emitUpTo(int64_t upto)
+{
+    lowFinalize(floorDiv(sCur, lD) - lS);
+    for (int64_t idx = emitted; idx < upto; idx++) {
+        int o = (int)(idx & olaMask);
+        float norm = 1.0f / std::max(olaW[o], kMinWeight);
+        const float hbNorm = 1.0f / std::max(hbW[o], kMinWeight);
+        olaW[o] = hbW[o] = 0.f;
+        for (int c = 0; c < C; c++) {
+            chTmp[c] = ola[c][o] * norm + hbOla[c][o] * hbNorm;
+            ola[c][o] = hbOla[c][o] = 0.f;
+        }
+        lowInterpAll(lFin, kLowRing - 1, idx, 1.f, chTmp.data());
+        inverseTransform(chTmp.data());
+        int64_t f = idx & fifoMask;
+        for (int c = 0; c < C; c++) fifo[c][f] = chTmp[c];
+    }
+    if (upto > emitted) emitted = upto;
+}
+
+void Source::unitAna(int c)
+{
+    const float *fr = frame[c].data();
+    for (int i = 0; i < N; i++) tmp[(i + H2) & (N - 1)] = fr[i] * wa[i];
+    fft.forward(tmp.data(), Xr[c].data(), Xi[c].data());
+    if (c == 0) lowAnalyse();
+    if (c == 0) {
+        for (int i = 0; i < N; i++) tmp[(i + H2) & (N - 1)] = fr[i] * wa[i] * ramp[i];
+        fft.forward(tmp.data(), Rr.data(), Ri.data());
+    }
+}
+
+void Source::unitPolar()
+{
+    frameAnalysed = true;
+    const float *xr = Xr[0].data(), *xi = Xi[0].data();
+    const double expect = kTwoPi * Ha / N;
+    const double toBin = N / (kTwoPi * Ha);
+    // Stored phases are zero after a reset, so the first frame is not special.
+    float *__restrict fb = fbin.data(), *__restrict om = omega.data();
+    polar(NB, xr, xi, phPrev.data(), expect, mag.data(), ph.data(), om);
+    const double toOmega = kTwoPi / N;
+    for (int k = 0; k < NB; k++) {
+        const float f = (float)(k + om[k] * toBin);
+        fb[k] = f;
+        om[k] = (float)(toOmega * f);
+    }
+    mag[0] *= 0.5f;
+    mag[NB - 1] *= 0.5f;
+    fbin[0] = omega[0] = 0.f;
+}
+
+void Source::unitPeaks()
+{
+    nPeaks = 0;
+    if (bypassPeaks) {
+        for (int k = 0; k < NB; k++) {
+            peaks[nPeaks++] = k;
+            region[k] = k;
+        }
+        return;
+    }
+    // Below B every bin is a candidate, below n64 every candidate a peak, below n8 a candidate
+    // must top the bins it is nearest to. Bins of the reference frame (172 Hz, 690 Hz, 5.5 kHz).
+    const int B = kRefN / 256, n64 = kRefN / 64, n8 = kRefN / 8, top = NB - 1;
+    // F_k: the bin that bin k's frequency estimate points to
+    for (int k = 0; k < NB; k++) {
+        int F = (int)std::floor(fbin[k] + 0.5);
+        if (F < 1) F = k;
+        fIdx[k] = std::min(F, N / 2 - 1);
+    }
+    // d_k = F_k - k. Index 0 is 1 and bins 1..B-1 are never written, so they read 0.
+    auto dk = [&](int k) -> int { return k == 0 ? 1 : k < B ? 0 : fIdx[k] - k; };
+    int nc = 0;
+    for (int k = 1; k < top; k++) {
+        bool c;
+        if (k < B) c = true;
+        else if (k < 2 * B) c = dk(k) < 1 && dk(k - 1) >= 0;
+        else c = dk(k) < 1 && dk(k - 1) > 0;
+        if (!c && k >= B && (prevState[k] == 2 || prevState[k] == 3)) c = true;
+        if (c) cand[nc++] = k;
+    }
+    for (int i = 0; i < nc; i++) {
+        const int k = cand[i];
+        bool acc;
+        if (k < n64) {
+            acc = true;
+        } else if (k < n8) {
+            // span of bins closer to this candidate than to its neighbours
+            int lo = i > 0 ? (cand[i - 1] + k + 1) / 2 : 1;
+            int hi = i + 1 < nc ? (k + cand[i + 1]) / 2 : top;
+            acc = mag[k] >= mag[lo] && mag[k] >= mag[hi];
+        } else {
+            acc = (i == 0 || mag[k] >= mag[cand[i - 1]]) && (i + 1 == nc || mag[k] >= mag[cand[i + 1]]);
+            if (!acc && (prevState[k] == 2 || prevState[k] == 3)) acc = true;
+        }
+        if (acc) peaks[nPeaks++] = k;
+    }
+    // Nyquist is always a peak: the last accepted peak moves to the top bin
+    if (nPeaks == 0) peaks[nPeaks++] = top;
+    else peaks[nPeaks - 1] = top;
+    // each bin takes the peak nearest to F_k (ties to the lower one). One sweep finds the
+    // nearest peak for every possible F_k.
+    for (int t = 0, i = 0; t < N / 2; t++) {
+        while (i < nPeaks - 1 && peaks[i] < t) i++;
+        nearPeak[t] = i > 0 && t - peaks[i - 1] <= peaks[i] - t ? i - 1 : i;
+    }
+    for (int k = 0; k < NB; k++) region[k] = nearPeak[fIdx[k]];
+}
+
+void Source::unitTrans()
+{
+    const int B = kRefN / 256;  // bins under 172 Hz form one region
+    const bool first = frameCount == 0;
+    // Transient regions: one per peak, plus one shared by the bins below B.
+    const int extra = nPeaks;
+    for (int i = 0; i < nPeaks; i++) peakRid[i] = peaks[i] < B ? extra : i;
+    for (int k = 0; k < NB; k++) rid[k] = k < B ? extra : peakRid[region[k]];
+    const int nR = nPeaks + 1;
+    for (int i = 0; i < nR; i++) rEnew[i] = rEold[i] = rFlux[i] = rCnum[i] = 0;
+
+    const int L = std::min(N / (4 * Ha) + 1, std::max(2, (int)std::min<int64_t>(frameCount, 1 << 20)));
+    const float *old = hist[((histHead - L) % histCap + histCap) % histCap].data();
+    const double invN2 = 1.0 / ((double)N * N);
+    double Etot = 0, EfcAll = 0, CfcAll = 0;
+    const float *xr = Xr[0].data(), *xi = Xi[0].data();
+    // Neighbouring bins mostly share a region, so sums run in registers until it changes.
+    int cur = rid[0];
+    double sNew = 0, sNum = 0, sOld = 0, sFlux = 0;
+    for (int k = 0; k < NB; k++) {
+        if (rid[k] != cur) {
+            rEnew[cur] += sNew;
+            rCnum[cur] += sNum;
+            rEold[cur] += sOld;
+            rFlux[cur] += sFlux;
+            sNew = sNum = sOld = sFlux = 0;
+            cur = rid[k];
+        }
+        const double m = mag[k], mo = old[k];
+        double cn = Rr[k] * xr[k] + Ri[k] * xi[k];  // Re(R conj X)
+        if (k == 0 || k == NB - 1) cn *= 0.25;
+        sNew += m * m;
+        sNum += cn;
+        sOld += mo * mo;
+        const double d = m - mo;
+        if (d * d * invN2 > 1e-14) sFlux += d * d;
+        Etot += m * m;
+        if (k >= B / 2) {
+            EfcAll += m * m;
+            CfcAll += cn;
+        }
+    }
+    rEnew[cur] += sNew;
+    rCnum[cur] += sNum;
+    rEold[cur] += sOld;
+    rFlux[cur] += sFlux;
+    const double s = std::min(1.0, Ha / (N / 8.0));
+    const bool wide = bypassPeaks || freeze;
+    const double lo = (wide ? -0.5 : -0.2) * s, hi = (wide ? 0.5 : 0.1) * s;
+    const double gl = wide ? -0.5 : (r >= 1.5 ? -0.25 : -0.225);
+    // The code negates the time moment: negative means the energy sits in the newer half.
+    const double fc = EfcAll > 0 ? -CfcAll / EfcAll : 0.0;
+    const bool changed = r != rPrev;
+    double E1 = 0, E2 = 0, E3 = 0;
+    bool pending = false;
+    for (int g = 0; g < nR; g++) {
+        const int P = g == extra ? 0 : peaks[g];
+        const int prev = prevState[P];
+        const double flux = rFlux[g] * invN2 / (rEold[g] * invN2 + 1e-24);
+        const double cen = rEnew[g] > 0 ? -rCnum[g] / rEnew[g] : 0.0;
+        const double Eg = rEnew[g];
+        rCen[g] = cen;
+        int st;
+        if (flux <= 0.75) {
+            st = 0;
+        } else if (cen <= lo || fc <= gl) {
+            st = first ? 2 : 1;
+            E1 += Eg;
+        } else if (cen < hi || prev == 1) {
+            st = (flux <= 5 ? prev == 1 : prev != 2) ? 2 : 0;
+            if (st == 2) {
+                pending = true;
+                E2 += Eg;
+            }
+        } else {
+            if (!changed || prev != 2) {
+                st = rPrev < 0.5 ? 3 : (first ? 2 : 0);
+                if (st == 3) E3 += Eg;
+            } else {
+                st = 1;
+                E1 += Eg;
+            }
+        }
+        rState[g] = (uint8_t)st;
+    }
+    // onset position: the largest absolute sample of the windowed, rotated frame
+    onsetD = 0;
+    if (pending) {
+        const float *fr = frame[0].data();
+        float best = -1;
+        int bj = 0;
+        for (int j = 0; j < N; j++) {
+            int i = (j + H2) & (N - 1);
+            float a = std::fabs(fr[i] * wa[i]);
+            if (a > best) {
+                best = a;
+                bj = j;
+            }
+        }
+        int d = bj;
+        if (d > Ha) d = d <= N - Ha ? 0 : d - N;
+        onsetD = d;
+    }
+    // frame overrides (a tracked-edge override is left out)
+    if (Etot > 0) {
+        if (E2 / Etot > 0.2)
+            for (int g = 0; g < nR; g++)
+                if (rState[g] == 1) rState[g] = 2;
+        if (E1 / Etot > 0.2 && fc < lo && E2 < E1)
+            for (int g = 0; g < nR; g++)
+                if (rState[g] == 2) rState[g] = 1;
+        if (E3 / Etot > 0.4)
+            for (int g = 0; g < nR; g++)
+                if (rState[g] == 0) rState[g] = 3;
+    }
+    for (int k = 0; k < NB; k++) state[k] = rState[rid[k]];
+#ifdef BIBBY_TRACE
+    {
+        double en[4] = {0, 0, 0, 0};
+        for (int g = 0; g < nR; g++) en[rState[g]] += rEnew[g];
+        double lo4[4] = {0, 0, 0, 0};
+        for (int k = 0; k < NB && k * inRate / N < 1100; k++) lo4[state[k]] += mag[k] * mag[k];
+        TRACE("frame %lld a=%.0f Ha=%d r=%.4f fc=%.3f pend=%d d=%d peaks=%d E=%.3g e0..3=%.2g/%.2g/%.2g/%.2g "
+              "low0..3=%.2g/%.2g/%.2g/%.2g\n",
+              (long long)frameCount, aCur, Ha, r, fc, (int)pending, onsetD, nPeaks, Etot, en[0], en[1], en[2],
+              en[3], lo4[0], lo4[1], lo4[2], lo4[3]);
+    }
+#endif
+    // push history
+    std::memcpy(hist[histHead].data(), mag.data(), sizeof(float) * NB);
+    histHead = (histHead + 1) % histCap;
+}
+
+void Source::unitPhase()
+{
+    const int Hs = lastHs;
+    if (freeze) {
+        for (int k = 0; k < NB; k++) {
+            double s = phs[k] + omega[k] * Hs;
+            rotTh[k] = k < lFollow && lowLeads(k) ? lTh[2 * k] : s - ph[k];
+            rotG[k] = 1.f;
+        }
+        rotate(NB, ph.data(), phs.data(), rotc.data(), rots.data(), mTh.data());
+        return;
+    }
+    // Peaks advance by their measured frequency. Every other bin takes its peak's rotation,
+    // which is identity phase locking, and the accumulators follow in every pass.
+    float *peakTh = peakTheta.data();
+    for (int i = 0; i < nPeaks; i++) {
+        int P = peaks[i];
+        peakTh[i] = (float)wrapPhase(phs[P] + omega[P] * Hs - ph[P]);
+    }
+    // State 2 re-anchors an onset found onsetD samples from the frame centre: the bin takes
+    // its analysis phase plus a linear ramp that moves the onset to rprev * onsetD, and is
+    // scaled by G and the window make-up (see transientParams). Resetting the phase,
+    // not accumulating it, gives the right click timing and level.
+    double gain2, rampK;
+    transientParams(gain2, rampK);
+    // An onset is re-anchored only in the first pass of a frame. In the later passes of a
+    // multi-pass frame the region advances like state 0, and the next frame sees prev = 0.
+    if (pass > 0)
+        for (int k = 0; k < NB; k++)
+            if (state[k] == 2) state[k] = 0;
+    for (int k = 0; k < NB; k++) {
+        double th, gain = 1.0;
+        if (k < lFollow && state[k] != 2 && lowLeads(k)) {
+            th = lTh[2 * k];  // state 1 here is held in unitRotOla too
+        } else if (state[k] == 2) {
+            th = rampK * k;
+            gain = gain2;
+        } else {
+            // State 1 (an onset still in the newer half of the frame) keeps the locked phase
+            // here. Its magnitude is replaced by the held one in unitRotOla.
+            th = peakTh[region[k]];
+        }
+        rotTh[k] = th;
+        rotG[k] = (float)gain;
+    }
+    rotate(NB, ph.data(), phs.data(), rotc.data(), rots.data(), mTh.data());
+}
+
+void Source::unitRotOla(int c)
+{
+    const float *xr = Xr[c].data(), *xi = Xi[c].data();
+    float *yr = yBufR.data(), *yi = yBufI.data();
+    // A state 1 bin plays the magnitude it had before the onset (held from its last state 0
+    // or 3 frame, not refreshed right after state 2). After silence that is 0, so a click
+    // gets no pre-echo, while a note that was already sounding carries on.
+    const bool hold = !noStretch() && !freeze;
+    float *hm = held[c].data();
+    for (int k = 1; k < NB - 1; k++) {
+        float a = xr[k], b = xi[k];
+        yr[k] = a * rotc[k] - b * rots[k];
+        yi[k] = a * rots[k] + b * rotc[k];
+        if (!hold) continue;
+        float m = std::sqrt(a * a + b * b);
+        if (state[k] == 1) {
+            float f = m > 1e-30f ? hm[k] / m : 0.f;
+            yr[k] *= f;
+            yi[k] *= f;
+        } else if (state[k] != 2 && prevState[k] != 2) {
+            hm[k] = m;
+        }
+    }
+    // DC and Nyquist are rebuilt as real values
+    yr[0] = xr[0];
+    yi[0] = 0;
+    yr[NB - 1] = xr[NB - 1];
+    yi[NB - 1] = 0;
+    for (int k = cutBin + 1; k < NB; k++) yr[k] = yi[k] = 0.f;
+    if (bandOn)
+        for (int k = bandBin; k < NB; k++)
+            if (hbMask[k]) yr[k] = yi[k] = 0.f;
+    fft.inverse(yr, yi, tOut.data());
+    float *o = ola[c].data();
+    int64_t start = sCur - H2;
+    for (int i = 0; i < N; i++) {
+        float x = tOut[(i + H2) & (N - 1)] * ws[i];
+        o[(start + i) & olaMask] += x;
+    }
+    if (c == 0)
+        for (int i = 0; i < N; i++) olaW[(start + i) & olaMask] += prod[i];
+    bandOla(c);
+    lowSynth(c);
+}
+
+void Source::runUnit()
+{
+    if (resyncPending) {
+        doResync();
+        return;
+    }
+    if (!primed) {
+        prime();
+        return;
+    }
+    switch (unit) {
+    case U_BEGIN:
+        unitBegin();
+        break;
+    case U_ANA:
+        unitAna(unitCh);
+        if (++unitCh >= C) {
+            unitCh = 0;
+            unit = U_POLAR;
+        }
+        break;
+    case U_POLAR:
+        unitPolar();
+        lowPolar();
+        unit = U_PEAKS;
+        break;
+    case U_PEAKS:
+        unitPeaks();
+        unit = U_TRANS;
+        break;
+    case U_TRANS:
+        unitTrans();
+        lowPeaks();
+        kickFrame();
+        unit = U_PHASE;
+        break;
+    case U_PHASE:
+        lowPhase();
+        unitPhase();
+        lowRotations();
+        unit = U_BAND;
+        break;
+    case U_BAND:
+        bandPrepare();
+        bandMask();
+        unit = U_ROT;
+        unitCh = 0;
+        break;
+    case U_ROT:
+        unitRotOla(unitCh);
+        if (++unitCh >= C) finishPass();
+        break;
+    default:
+        unit = U_BEGIN;
+    }
+}
+
+void Source::finishPass()
+{
+    unitCh = 0;
+    unit = U_BEGIN;
+    if (frameAnalysed) {
+        // end of analysis for this frame (also when freeze arrived mid-hop)
+        std::memcpy(phPrev.data(), ph.data(), sizeof(float) * NB);
+        std::memcpy(lPhPrev.data(), lPh.data(), sizeof(float) * lNB);
+        std::memcpy(prevState.data(), state.data(), NB);
+        frameCount++;
+        frameAnalysed = false;
+    }
+    if (freeze) {
+        pass = 0;
+        return;
+    }
+    pass++;
+    if (pass >= passes) pass = 0;
+}
+
+void Source::doResync()
+{
+    resyncPending = false;
+    resyncs++;
+    resyncsThisCall++;
+    // A restart the engine chose (direction change, drift) always fades, at least N/16:
+    // the old and new streams agree on position but not on phase.
+    captureTail(std::max(xfade, N / 16));
+    // keep E and oNow: the stream continues from where the output should be
+    primed = false;
+    prime();
+}
+
+double Source::process(float **out, int n)
+{
+    int done = 0;
+    if (n <= 0) return E;
+    resyncsThisCall = 0;
+    while (done < n) {
+        int m = std::min(kChunk, n - done);
+        if (!primed || resyncPending) runUnit();
+        // vocoder samples needed for m outputs
+        auto needEnd = [&]() {
+            double last = resPos + (m - 1) * q;
+            return (int64_t)std::floor(last) + resHalf + 2;
+        };
+        int guard = 0;
+        bool stalled = false;
+        while (emitted < needEnd() || resyncPending || !primed) {
+            runUnit();
+            if (++guard > 1000000) {  // cannot happen, keeps a bug from hanging audio
+                stalled = true;
+                stalls++;
+                break;
+            }
+        }
+        // spread the remaining work: spend credit earned by consumed output,
+        // staying at most two hops ahead.
+        credit += m * q * unitsPerHop() / std::max(1.0, hsNom);
+        if (credit > 3.0 * unitsPerHop()) credit = 3.0 * unitsPerHop();
+        const int64_t room = fifoMask + 1 - N - kChunk * (int64_t)kMaxQ;
+        while (credit >= 1 && emitted < needEnd() + (int64_t)(2 * hsNom) + resHalf && !resyncPending &&
+               emitted - (int64_t)std::floor(resPos) < room) {
+            runUnit();
+            credit -= 1;
+        }
+        render(out, done, m);
+        if (stalled)  // the FIFO was not filled: silence instead of stale samples
+            for (int c = 0; c < C; c++) std::fill(out[c] + done, out[c] + done + m, 0.f);
+        done += m;
+        oNow += m;
+        if (!freeze) E = eBase + dir * v * (double)(oNow - oBase);
+    }
+    return E;
+}
+
+}  // namespace bibby

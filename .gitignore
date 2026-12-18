@@ -1,0 +1,11 @@
+build*/
+out/
+signals/
+*.o
+*.a
+*.so
+*.wasm
+__pycache__/
+*.pyc
+.cache/
+compile_commands.json

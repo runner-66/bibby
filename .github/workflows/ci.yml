@@ -1,0 +1,38 @@
+name: ci
+on: [push, pull_request]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cxx: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build with warnings as errors
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+                -DBIBBY_WERROR=ON -DBIBBY_BUILD_SHARED=ON
+          ninja -C build
+      - run: build/bibby_tests
+      - name: Install rules
+        run: cmake --install build --prefix "$PWD/install" && test -f install/include/bibby.h
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBIBBY_SANITIZE=ON
+          ninja -C build
+      - run: build/bibby_tests
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -A x64 -DBIBBY_BUILD_SHARED=ON
+      - run: cmake --build build --config Release
+      - run: build/Release/bibby_tests.exe
