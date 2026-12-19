@@ -25,7 +25,7 @@ fill()  ->  front end  ->  low split  ->  phase vocoder  ->  limiter  ->  sinc r
    their onset. See below.
 4. **Grains** (`bibby_set_crisp`). Above a crossover (1.5 kHz up to 2x stretch) steady bins are
    taken from a time-domain grain stretcher. This keeps hits sharp.
-5. **Limiter** (`bibby_set_limiter`). A stretch can push peaks over full scale. The vocoder output
+5. **Limiter** (`bibby_set_limiter`, off by default). A stretch can push peaks over full scale. When it is on, the vocoder output
    passes a 20 ms lookahead limiter that keeps clipping the input already had. See below.
 6. **Resampler.** Pitch and varispeed are a resampling of the stretched signal. The vocoder
    stretches by `tempo change x pitch`, then the resampler brings the length back.
@@ -223,8 +223,14 @@ seek resets them. The level is right but the waveform is not a copy of the input
 ### A limiter that keeps the input's clipping
 
 The vocoder keeps the level of every component but not how their peaks line up, so a loud master
-comes out up to 5 dB over full scale at 1.5x. The engine has no way to know the host won't clip
-it, so it limits itself.
+comes out up to 5 dB over full scale at 1.5x. The engine has no way to know whether the host will
+clip it. It is off by default: it was first on by default, but comparisons against Elastique (which
+never limits and returns float above 1.0) showed the limiter burying and smearing snares. Its gain
+dips are 40 ms wide triangles, so a hit's peak is cut harder than its body. On dense metal it was
+engaged for most of the track (median gain -2.1 dB). A shorter window only trades level for flatter
+peaks, and a phase-based peak reduction tried offline cost too much CPU and left its own artifacts.
+So the default leaves headroom to the host's mixer, and the limiter stays for hosts that need a
+guarantee.
 
 The limiter is its own class (`src/limiter.h`, `src/limiter.cpp`). It sits between the overlap-add and the FIFO and works one sample at a time. A sample's wanted
 gain is the ceiling over its linked peak, the gain at each point is the minimum over 10 ms either

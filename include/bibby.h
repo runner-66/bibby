@@ -118,8 +118,16 @@ BIBBY_API void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, dou
 BIBBY_API void bibby_set_crisp(bibby_source *s, double amount);
 
 /*
- * Output ceiling, linear (default 1.0, 0 = off). Stretching can push a loud master past full
- * scale. The limiter looks 20 ms ahead and brings those peaks down to the ceiling. It costs no
+ * Output ceiling, linear (default 0 = off). Stretching can push a loud master past full scale:
+ * a loud master with no headroom can come out 3 to 6 dB over, because stretching moves the phases
+ * of the mix against each other. By default the output is NOT limited and bibby_process can
+ * return samples above 1.0. The host must leave headroom (turn the deck down, or limit on its
+ * master bus) or the converter will clip them.
+ *
+ * The limiter is for hosts that send bibby's output straight to a device, with no mixer in
+ * between. It lowers the level and softens drum hits (a snare's peak is cut more than its body),
+ * so use it only where nothing downstream can handle the overshoot. With it on, the limiter looks 20 ms
+ * ahead and brings those peaks down to the ceiling. It costs no
  * extra latency in the reported position, but the vocoder runs 20 ms further ahead of the output. Where the input itself was
  * hard clipped (repeated runs of three or more equal samples at 0.9 or above) its clipping is kept: those
  * regions are not limited and pass through a soft knee that starts 1 dB under the clip level and

@@ -48,7 +48,7 @@ memory. A negative `frames` means read backwards.
 | `formant_hold` | 1: the spectral envelope stays with the source. 0: it follows the pitch |
 | `formant_shift_semitones` | formant knob, used only while `formant_hold` is 1 |
 | `bibby_set_crisp` | 0 to 1, sharper highs from grains. A slider fits better than a button |
-| `bibby_set_limiter` | output ceiling, linear. 1.0 by default, 0 is off. See below |
+| `bibby_set_limiter` | output ceiling, linear. 0 (off) by default. See below |
 
 Formant hold is meant for vocal stems. Sparse tonal material pitched an octave or more under it
 comes out a few dB quieter (3 to 9 dB for a lone tone an octave up), so don't switch it on for
@@ -57,7 +57,20 @@ every stem.
 ## Peaks above full scale
 
 Stretching moves the phases of a mix against each other, so a loud master with no headroom can
-come out several dB over full scale. Bibby limits that by default: a 20 ms lookahead brings
+come out several dB over full scale (up to about 6 dB on a loud, clipped master, 3 to 4 dB on
+most). **By default bibby does not limit, and `bibby_process` can return samples above 1.0.** A
+host that writes 16-bit audio or hands the samples to a device without headroom will clip them,
+and that clipping is audible as distortion. Turn each deck down (3 to 6 dB covers most
+material), or limit on the master bus after the decks are mixed. The mixer is the right place for
+this, since it knows how loud the sum is.
+
+`bibby_set_limiter(s, ceiling)` switches on an optional limiter for hosts that send bibby's output
+straight to a device with no mixer in between. It can affect the output quality. Its gain
+moves over 20 ms, so a loud drum hit gets its peak cut more than its body, and on a hot master that
+softens snares and lowers the level by 2 dB or more. On a loud rock master a snare's
+peak to body ratio fell by about 0.3 to 0.5 dB, and by 4 dB or more for the loudest hits, and the
+snares were audibly buried when compared with the unlimited output. Use it only when nothing
+downstream can take the overshoot. The limiter's 20 ms lookahead brings
 peaks down to the ceiling and leaves everything under it alone. Where the input was hard clipped
 its clipping is kept (see below for what counts), so a track that was
 clipped on purpose does not pump. Those regions pass through a soft knee that starts 1 dB under
@@ -65,8 +78,8 @@ the clip level and never goes above it, which takes the plateau down by about 0.
 stretch and no pitch change, input within the ceiling comes out unchanged, clipped or not. Clipping
 means runs of three or more equal samples at 0.9 or above, with a second run at the same level
 within 100 ms. One such run alone does not count, since music has them by chance. A synthetic
-square wave that stays at one level above 0.9 is treated like a clipped one. If the host has its own limiter, call
-`bibby_set_limiter(s, 0)` before the first `bibby_seek`. Pitch shift and varispeed can still
+square wave that stays at one level above 0.9 is treated like a clipped one. To turn it on or off, call
+`bibby_set_limiter` before the first `bibby_seek`. Pitch shift and varispeed can still
 overshoot the ceiling by a fraction of a dB, from the resampler.
 
 ## How soon a change is heard

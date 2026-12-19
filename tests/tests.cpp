@@ -96,12 +96,12 @@ static Input sine(int channels, double sec, double f, double sr = 44100, double 
 
 static std::vector<std::vector<float>> render(Input &in, double tr, double pitch, int total, int block,
                                               int firstBlock = 0, double sr = 44100, long *allocs = nullptr,
-                                              double ceiling = 1.0)
+                                              double ceiling = -1.0)  // -1: leave the library default
 {
     int C = (int)in.ch.size();
     bibby_source *s = bibby_create(fillCb, &in, C, sr, sr, 0.1f, 0, 0);
     bibby_set_ratios(s, tr, pitch, 1.0);  // formant hold off
-    bibby_set_limiter(s, ceiling);
+    if (ceiling >= 0) bibby_set_limiter(s, ceiling);
     bibby_seek(s, 0);
     std::vector<std::vector<float>> out(C, std::vector<float>(total + block));
     std::vector<float *> p(C);
@@ -200,6 +200,17 @@ static void testLimiter()
     const double st = 1.5;
     const int total = (int)(3.0 * 44100 * st);
     const size_t a = 22050, b = total - 22050;
+    // 0. The default is limiter off: same as an explicit 0, and a hot input comes out above 1.0
+    {
+        Input h1 = sine(2, 3.0, 220, 44100, 1.5), h2 = h1;
+        auto def = render(h1, 1 / st, 1.0, total, 512);
+        auto off = render(h2, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 0.0);
+        double d = 0;
+        for (int i = 0; i < total; i++) d = std::max(d, (double)std::fabs(def[0][i] - off[0][i]));
+        double pk = peakOf(def[0], a, b);
+        CHECK(d == 0, "limiter: the default differs from limiter off by %g", d);
+        CHECK(pk > 1.3, "limiter: default output peak %.3f, expected the input's 1.5 to survive", pk);
+    }
     // 1. Over the ceiling and not clipped: limited, level close to the ceiling
     {
         Input in = sine(2, 3.0, 220, 44100, 0.9);
@@ -215,7 +226,7 @@ static void testLimiter()
     // 2. Under the ceiling, or the limiter off: untouched, identical
     {
         Input a1 = sine(2, 3.0, 220, 44100, 0.9), a2 = a1;
-        auto on = render(a1, 1 / st, 1.0, total, 512);
+        auto on = render(a1, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 1.0);
         auto off = render(a2, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 0.0);
         double d = 0;
         for (int i = 0; i < total; i++) d = std::max(d, (double)std::fabs(on[0][i] - off[0][i]));
@@ -227,7 +238,7 @@ static void testLimiter()
         for (auto &ch : in.ch)
             for (auto &x : ch) x = std::max(-0.95f, std::min(0.95f, x));
         Input in2 = in;
-        auto on = render(in, 1 / st, 1.0, total, 512);
+        auto on = render(in, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 1.0);
         auto off = render(in2, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 0.0);
         double pk = peakOf(on[0], a, b);
         double db = 20 * std::log10(rms(on[0], a, b) / rms(off[0], a, b));
@@ -242,7 +253,7 @@ static void testLimiter()
         for (auto &ch : in.ch)
             for (int i = 0; i < 3; i++) ch[44100 + i] = 0.7f;
         Input in2 = in;
-        auto on = render(in, 1 / st, 1.0, total, 512);
+        auto on = render(in, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 1.0);
         auto off = render(in2, 1 / st, 1.0, total, 512, 0, 44100, nullptr, 0.0);
         double d = 0;
         for (int i = 0; i < total; i++) d = std::max(d, (double)std::fabs(on[0][i] - off[0][i]));
@@ -254,7 +265,7 @@ static void testLimiter()
         for (auto &ch : in.ch)
             for (auto &x : ch) x = std::max(-0.95f, std::min(0.95f, x));
         Input in2 = in;
-        auto on = render(in, 1.0, 1.0, 2 * 44100, 512);
+        auto on = render(in, 1.0, 1.0, 2 * 44100, 512, 0, 44100, nullptr, 1.0);
         auto off = render(in2, 1.0, 1.0, 2 * 44100, 512, 0, 44100, nullptr, 0.0);
         double d = 0;
         for (int i = 0; i < 2 * 44100; i++) d = std::max(d, (double)std::fabs(on[0][i] - off[0][i]));

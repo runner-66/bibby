@@ -207,7 +207,8 @@ void usage()
                  "  --formant-ratio F    pass F as the raw formant argument (envelope moves by pitch/F)\n"
                  "  --crisp A            0..1, how much of the highs is stretched as short grains (default 0)\n"
                  "  --out-rate HZ        output sample rate (default = input rate)\n"
-                 "  --limit C            output ceiling, linear, 0 = off (default 1). Keeps clipping the input had\n"
+                 "  --limit C            output ceiling, linear, 0 = off (default 0). On, it limits the peaks a stretch\n"
+                 "                       adds and keeps clipping the input had. It can soften drum hits, see docs\n"
                  "  --block N            frames per process call (default 512)\n"
                  "  --first-block N      frames in the first process call only\n"
                  "  --time-ratio R       raw time ratio (0 = freeze); --stretch then only sets the length\n"
@@ -235,7 +236,7 @@ int main(int argc, char **argv)
     bool formantOn = false;
     double crisp = 0;
     float p6 = 0.1f;
-    double ceil = 1.0;
+    double ceil = 0.0;  // limiter off, like the reference. Writes float, so peaks above 1.0 are kept
     const char *logPath = nullptr, *posPath = nullptr;
     for (int i = a0 + 2; i < argc; i += 2) {  // every option takes one value
         const char *a = argv[i];

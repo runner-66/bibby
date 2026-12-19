@@ -19,9 +19,10 @@ while the formant argument is 1, so it can be switched on and off per track, at 
 a click. `bibby_set_crisp` switches on
 the grain path for the highs by an amount from 0 to 1. It is off by default.
 
-A stretch can push a loud master past full scale. The output has a lookahead limiter, on by default,
-that brings those peaks to a ceiling and keeps any clipping the input already had. See
-`bibby_set_limiter` in [docs/integration.md](docs/integration.md).
+A stretch can push a loud master past full scale, by 3 to 6 dB on a master with no headroom. Bibby
+does not limit by default and can return samples above 1.0, so turn the deck down or limit on the
+mixer's master bus. An optional lookahead limiter is there for hosts with no mixer, and it can soften
+drum hits. See `bibby_set_limiter` in [docs/integration.md](docs/integration.md).
 
 Two parts go further than a plain vocoder. Below about 1 kHz a second vocoder with twice the time per frame
 stretches the lows, so 808s keep their overtones steady. Kicks found in that band play as recorded
@@ -103,7 +104,7 @@ position `pos`, reading backwards when `frames < 0`. A `time_ratio` of exactly 0
 |---|---|
 | `build/bibby_tests` | unit tests (FFT, level, timing, channels, pitch, rates, kick shape, freeze, reverse, deck controls, no allocation, block-size independence, bad input, seeks and resyncs, memory, formant hold) |
 | `build/bibby_bench` | CPU use and worst block time. `build/bibby_bench spikes`: worst block while the controls move |
-| `build/bibby_run in.wav out.wav --stretch S --pitch ST` | render a file. Run it without arguments for the options (`--limit C` sets the output ceiling, 0 turns the limiter off) |
+| `build/bibby_run in.wav out.wav --stretch S --pitch ST` | render a file. Run it without arguments for the options (`--limit C` sets the output ceiling and turns the limiter on, the default 0 is off) |
 | `./run_tests.sh` | the test corpus through Bibby, plain and with formant hold and crisp highs, measured |
 | `tools/lint.sh` | clang-format and clang-tidy, as CI runs them. `tools/lint.sh --fix` reformats in place. CI pins the versions in `tools/lint-requirements.txt` |
 | `python3 -I tools/click_metrics.py` | single-click transient table |

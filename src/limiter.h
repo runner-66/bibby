@@ -98,7 +98,7 @@ class Limiter {
     float knee(float x) const;
 
   private:
-    double ceiling = 1.0;
+    double ceiling = 0.0;  // off by default, see bibby_set_limiter
     bool active = false;
     int half = 1;  // w: half width of the minimum and the smoothing, frames
     int look = 0;
