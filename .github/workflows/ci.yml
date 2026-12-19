@@ -6,7 +6,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.3
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build clang-format clang-tidy
+      - name: Install the pinned clang-format and clang-tidy
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install -r tools/lint-requirements.txt
+          echo "$RUNNER_TEMP/lint/bin" >> "$GITHUB_PATH"
       - run: BUILD=build bash tools/lint.sh
 
   linux:

@@ -105,7 +105,7 @@ position `pos`, reading backwards when `frames < 0`. A `time_ratio` of exactly 0
 | `build/bibby_bench` | CPU use and worst block time. `build/bibby_bench spikes`: worst block while the controls move |
 | `build/bibby_run in.wav out.wav --stretch S --pitch ST` | render a file. Run it without arguments for the options (`--limit C` sets the output ceiling, 0 turns the limiter off) |
 | `./run_tests.sh` | the test corpus through Bibby, plain and with formant hold and crisp highs, measured |
-| `tools/lint.sh` | clang-format and clang-tidy, as CI runs them. `tools/lint.sh --fix` reformats in place |
+| `tools/lint.sh` | clang-format and clang-tidy, as CI runs them. `tools/lint.sh --fix` reformats in place. CI pins the versions in `tools/lint-requirements.txt` |
 | `python3 -I tools/click_metrics.py` | single-click transient table |
 | `python3 -I tools/low_check.py` | kicks and 808s against the source and an ideal render |
 | `python3 -I tools/band_check.py` | crisp highs against plain: tones, clicks, hats, noise |

@@ -11,6 +11,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BUILD=${BUILD:-build}
+
+# clang-format output differs between releases, so say so when yours is not the one CI uses.
+want=$(sed -n 's/^clang-format==\(.*\)$/\1/p' tools/lint-requirements.txt)
+have=$(clang-format --version | sed -n 's/.*version \([0-9.]*\).*/\1/p')
+if [ "${have%%.*}" != "${want%%.*}" ]; then
+  echo "note: clang-format $have here, CI uses $want (tools/lint-requirements.txt). Differences may be the version." >&2
+fi
 FILES=$(git ls-files 'src/*.cpp' 'src/*.h' 'include/*.h' 'cli/*.cpp' 'bench/*.cpp' 'tests/*.cpp'; ls src/limiter.* 2>/dev/null)
 FILES=$(echo "$FILES" | sort -u)
 
