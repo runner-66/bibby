@@ -28,6 +28,28 @@ Two parts go further than a plain vocoder. Below about 1 kHz a second vocoder wi
 stretches the lows, so 808s keep their overtones steady. Kicks found in that band play as recorded
 for their first 30 ms. See [docs/design.md](docs/design.md).
 
+## Try it in a browser
+
+With [Emscripten](https://emscripten.org) installed:
+
+```sh
+emcmake cmake -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C build-wasm
+python3 web/serve.py
+```
+
+Then open http://localhost:8000 and load an audio file. You can change the settings while it plays
+and drag either waveform to scrub. The file is not uploaded anywhere. The page is in `web/`, and its
+module is `bibby_web.wasm`: the engine plus `web/host.cpp`.
+
+After building, test the page and its audio output with:
+
+```sh
+npm ci --prefix web
+(cd web && npx playwright install chromium)
+npm test --prefix web
+```
+
 ## Documentation
 
 | file | contents |
@@ -52,8 +74,8 @@ cmake -B build-android \
 # iOS (needs Xcode on a Mac, not tested yet)
 cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64
 
-# Web (needs Emscripten, not tested yet)
-emcmake cmake -B build-wasm -DCMAKE_BUILD_TYPE=Release
+# Web (needs Emscripten)
+emcmake cmake -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C build-wasm   # -> bibby_wasm.wasm, C exports for an AudioWorklet
 ```
 
@@ -69,7 +91,8 @@ Build options:
 | `BIBBY_INSTALL` | ON at top level | `cmake --install build --prefix DIR` installs the library, `bibby.h`, `bibby_run` and a CMake package |
 
 Windows: `cmake -B build -A x64 && cmake --build build --config Release`. CI (`.github/workflows/ci.yml`)
-builds with GCC and Clang, runs the tests under the sanitizers, and builds with MSVC.
+builds with GCC and Clang, runs the tests under the sanitizers, builds with MSVC, and builds and tests the
+web demo with Emscripten.
 
 The core also builds with `-fno-exceptions -fno-rtti`. If you build it without CMake, pass
 `-fno-math-errno -fno-trapping-math` as well. Without them the per-bin loops don't vectorise, and
@@ -106,7 +129,7 @@ position `pos`, reading backwards when `frames < 0`. A `time_ratio` of exactly 0
 | `build/bibby_bench` | CPU use and worst block time. `build/bibby_bench spikes`: worst block while the controls move |
 | `build/bibby_run in.wav out.wav --stretch S --pitch ST` | render a file. Run it without arguments for the options (`--limit C` sets the output ceiling and turns the limiter on, the default 0 is off) |
 | `./run_tests.sh` | the test corpus through Bibby, plain and with formant hold and crisp highs, measured |
-| `tools/lint.sh` | clang-format and clang-tidy, as CI runs them. `tools/lint.sh --fix` reformats in place. CI pins the versions in `tools/lint-requirements.txt` |
+| `tools/lint.sh` | the linters, as CI runs them: clang-format and clang-tidy, ruff, and for `web/` also ESLint, Stylelint and html-validate. Run `npm ci --prefix web` once first. `tools/lint.sh --fix` reformats C++ and Python in place. CI pins the versions in `tools/lint-requirements.txt` and `web/package-lock.json` |
 | `python3 -I tools/click_metrics.py` | single-click transient table |
 | `python3 -I tools/low_check.py` | kicks and 808s against the source and an ideal render |
 | `python3 -I tools/band_check.py` | crisp highs against plain: tones, clicks, hats, noise |

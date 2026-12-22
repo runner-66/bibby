@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bibby demo</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <h1>Bibby demo</h1>
+    <p class="intro">Time stretch, pitch shift and formants, live in your browser. Your file stays on your computer.</p>
+
+    <label id="drop" class="drop">
+      <input id="file" type="file" accept="audio/*">
+      <span id="filename">Choose an audio file or drop one here</span>
+    </label>
+    <p id="status" role="status"></p>
+
+    <section id="deck" hidden>
+      <canvas id="zoom" role="img" aria-label="Close-up waveform. Drag to scratch."></canvas>
+      <p class="hint">Drag the close-up like a record. Hold still and it goes quiet.</p>
+      <canvas id="overview" role="img" aria-label="Whole track. Click to jump, drag to scrub."></canvas>
+      <p class="hint">Click the whole track to jump there, or drag to scrub through it.</p>
+
+      <div class="transport">
+        <button id="play" type="button">Play</button>
+        <output id="time">0:00.0 / 0:00.0</output>
+        <label class="check"><input id="loop" type="checkbox" checked> Loop</label>
+        <button id="reset" type="button">Reset settings</button>
+      </div>
+
+      <div class="controls">
+        <label for="speed">Speed</label>
+        <input id="speed" type="range" min="-2" max="2" step="0.01" value="1">
+        <output for="speed"></output>
+
+        <label for="pitch">Pitch</label>
+        <input id="pitch" type="range" min="-12" max="12" step="0.1" value="0">
+        <output for="pitch"></output>
+
+        <label for="formant">Formant shift</label>
+        <input id="formant" type="range" min="-12" max="12" step="0.1" value="0" disabled>
+        <output for="formant"></output>
+
+        <label for="crisp">Crisp highs</label>
+        <input id="crisp" type="range" min="0" max="1" step="0.01" value="0">
+        <output for="crisp"></output>
+
+        <label for="gain">Volume</label>
+        <input id="gain" type="range" min="-24" max="0" step="0.5" value="-3">
+        <output for="gain"></output>
+      </div>
+
+      <div class="switches">
+        <label class="check"><input id="pitchLock" type="checkbox" checked> Pitch lock (speed changes tempo only)</label>
+        <label class="check"><input id="formantHold" type="checkbox"> Formant hold</label>
+        <label class="check"><input id="limiter" type="checkbox"> Limiter</label>
+      </div>
+      <p class="hint">Double-click a slider to put it back to its default. Space plays and pauses.</p>
+
+      <dl class="meters">
+        <div><dt>Peak</dt><dd id="peak">silent</dd></div>
+        <div><dt>FFT size</dt><dd id="fft"></dd></div>
+        <div><dt>Latency</dt><dd id="latency"></dd></div>
+        <div><dt>Resyncs</dt><dd id="resyncs">0</dd></div>
+        <div><dt>Stalls</dt><dd id="stalls">0</dd></div>
+      </dl>
+    </section>
+  </main>
+  <script src="app.js" type="module"></script>
+</body>
+</html>

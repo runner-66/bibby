@@ -11,6 +11,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/lint"
           "$RUNNER_TEMP/lint/bin/pip" install -r tools/lint-requirements.txt
           echo "$RUNNER_TEMP/lint/bin" >> "$GITHUB_PATH"
+      - run: npm ci --prefix web
       - run: BUILD=build bash tools/lint.sh
 
   linux:
@@ -39,6 +40,26 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBIBBY_SANITIZE=ON
           ninja -C build
       - run: build/bibby_tests
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 7.0.5
+          "$RUNNER_TEMP/emsdk/emsdk" activate 7.0.5
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build the wasm modules with warnings as errors
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcmake cmake -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release -DBIBBY_WERROR=ON
+          ninja -C build-wasm
+      - run: npm ci --prefix web
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+      - run: npm test --prefix web
 
   windows:
     runs-on: windows-latest

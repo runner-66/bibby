@@ -1,0 +1,81 @@
+:root {
+  color-scheme: dark;
+
+  --bg: #111316;
+  --panel: #1b1f24;
+  --line: #343b44;
+  --text: #e8eaed;
+  --muted: #9aa3ad;
+  --accent: #5ec8a8;
+  --warn: #ff7a6b;
+}
+
+input { accent-color: var(--accent); }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 system-ui, sans-serif;
+}
+
+main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { margin: 0; font-size: 1.6rem; }
+.intro, .hint { color: var(--muted); }
+.hint { margin: 4px 0 16px; font-size: 0.85rem; }
+
+.drop {
+  display: block;
+  padding: 20px;
+  border: 2px dashed var(--line);
+  border-radius: 10px;
+  text-align: center;
+  cursor: pointer;
+}
+.drop.over, .drop:hover, .drop:focus-within { border-color: var(--accent); }
+.drop input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+
+#status { color: var(--warn); }
+#status:empty { display: none; }
+#deck { margin-top: 20px; }
+
+canvas {
+  display: block;
+  width: 100%;
+  background: var(--panel);
+  border-radius: 8px;
+  touch-action: none;
+}
+#zoom { height: 120px; cursor: grab; }
+#zoom:active { cursor: grabbing; }
+#overview { height: 72px; cursor: pointer; }
+
+button {
+  padding: 6px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+#play { min-width: 92px; }
+
+.transport, .switches { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+#time { font-variant-numeric: tabular-nums; }
+#reset { margin-left: auto; }
+
+.controls {
+  display: grid;
+  grid-template-columns: max-content 1fr 6.5em;
+  gap: 10px 14px;
+  align-items: center;
+  margin: 20px 0;
+}
+.controls output { text-align: right; font-variant-numeric: tabular-nums; }
+
+.meters { display: flex; flex-wrap: wrap; gap: 24px; margin: 0; }
+.meters dt { color: var(--muted); font-size: 0.8rem; }
+.meters dd { margin: 0; font-variant-numeric: tabular-nums; }
+.meters .over { color: var(--warn); }

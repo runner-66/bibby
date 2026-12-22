@@ -1,6 +1,7 @@
-# The formatter and linter versions CI uses. clang-format output changes between releases (older
+# The C++ and Python formatter and linter versions CI uses. clang-format output changes between releases (older
 # ones put one-line function bodies differently), so a local run only agrees with CI on these.
 #   python3 -m venv .lint && .lint/bin/pip install -r tools/lint-requirements.txt
 #   PATH=$PWD/.lint/bin:$PATH tools/lint.sh
 clang-format==23.1.8
 clang-tidy==23.1.7
+ruff==0.17.8

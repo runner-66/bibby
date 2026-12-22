@@ -106,6 +106,16 @@ if(EMSCRIPTEN)
   target_link_options(bibby_wasm PRIVATE --no-entry -sSTANDALONE_WASM -sALLOW_MEMORY_GROWTH=0
     -sINITIAL_MEMORY=33554432
     "-sEXPORTED_FUNCTIONS=[_bibby_create,_bibby_destroy,_bibby_set_ratios,_bibby_process,_bibby_get_position,_bibby_seek,_bibby_latency,_bibby_set_deck,_bibby_set_crisp,_bibby_fft_size,_bibby_get_stats,_malloc,_free]")
+
+  # The module behind the browser demo in web/. Same engine and flags, plus web/host.cpp.
+  add_executable(bibby_web ${BIBBY_SOURCES} web/host.cpp)
+  target_include_directories(bibby_web PRIVATE include)
+  target_compile_options(bibby_web PRIVATE -msimd128 -fno-exceptions -fno-rtti ${BIBBY_MATH_FLAGS})
+  bibby_flags(bibby_web)
+  set_target_properties(bibby_web PROPERTIES SUFFIX ".wasm")
+  target_link_options(bibby_web PRIVATE --no-entry -sSTANDALONE_WASM -sALLOW_MEMORY_GROWTH=0
+    -sINITIAL_MEMORY=33554432
+    "-sEXPORTED_FUNCTIONS=[_web_create,_web_output,_web_process,_web_stat,_bibby_destroy,_bibby_set_deck,_bibby_set_crisp,_bibby_set_limiter,_bibby_seek,_bibby_get_position,_bibby_latency,_bibby_fft_size]")
 endif()
 
 if(BIBBY_INSTALL)

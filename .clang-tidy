@@ -1,4 +1,4 @@
-# Static checks, run by CI over src/, cli/, bench/ and tests/ (see tools/lint.sh). Warnings are
+# Static checks, run by CI over src/, cli/, bench/, tests/ and web/host.cpp (see tools/lint.sh). Warnings are
 # errors. Off on purpose, because the DSP code does these everywhere and on purpose:
 #   narrowing conversions (float, double and integer indices mix), signed bitwise (masks on
 #   int64 ring indices), integer division (exact halves in a float expression), const
@@ -47,5 +47,5 @@ Checks: >
   -misc-no-recursion,
   -misc-use-anonymous-namespace
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(src|include|cli|bench|tests)/.*'
+HeaderFilterRegex: '(src|include|cli|bench|tests|web)/.*'
 FormatStyle: file

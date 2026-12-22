@@ -4,7 +4,9 @@
 #   tools/lint.sh            check only, non-zero exit if anything is off
 #   tools/lint.sh --fix      reformat the files in place, then check
 #
-# Needs clang-format and clang-tidy. clang-tidy reads a build directory's compile_commands.json
+# The browser demo in web/ is also checked with ruff, ESLint, Stylelint and html-validate.
+#
+# Needs clang-format, clang-tidy, ruff and Node (run "npm ci --prefix web" once). clang-tidy reads a build directory's compile_commands.json
 # (BUILD=build by default, configured with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON if it is missing).
 
 set -euo pipefail
@@ -18,12 +20,13 @@ have=$(clang-format --version | sed -n 's/.*version \([0-9.]*\).*/\1/p')
 if [ "${have%%.*}" != "${want%%.*}" ]; then
   echo "note: clang-format $have here, CI uses $want (tools/lint-requirements.txt). Differences may be the version." >&2
 fi
-FILES=$(git ls-files 'src/*.cpp' 'src/*.h' 'include/*.h' 'cli/*.cpp' 'bench/*.cpp' 'tests/*.cpp'; ls src/limiter.* 2>/dev/null)
+FILES=$(git ls-files 'src/*.cpp' 'src/*.h' 'include/*.h' 'cli/*.cpp' 'bench/*.cpp' 'tests/*.cpp'; ls web/host.cpp; ls src/limiter.* 2>/dev/null)
 FILES=$(echo "$FILES" | sort -u)
 
 if [ "${1:-}" = "--fix" ]; then
   # shellcheck disable=SC2086
   clang-format -i $FILES
+  ruff format web
 fi
 
 echo "clang-format"
@@ -33,4 +36,14 @@ clang-format --dry-run -Werror $FILES
 [ -f "$BUILD/compile_commands.json" ] || cmake -S . -B "$BUILD" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON >/dev/null
 echo "clang-tidy"
 # shellcheck disable=SC2086
-clang-tidy -p "$BUILD" --quiet $(echo "$FILES" | grep '\.cpp$')
+clang-tidy -p "$BUILD" --quiet $(echo "$FILES" | grep '\.cpp$' | grep -v '^web/')
+# host.cpp only builds with Emscripten, so it is not in the compile commands. Its wasm import attributes mean
+# nothing to a native compiler.
+clang-tidy --quiet web/host.cpp -- -std=c++17 -Iinclude -Wno-unknown-attributes
+
+echo "ruff"
+ruff check web
+ruff format --check web
+
+echo "eslint, stylelint, html-validate"
+npm run --silent --prefix web lint

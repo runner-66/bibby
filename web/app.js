@@ -1,0 +1,304 @@
+// The demo page: loads a file, talks to the worklet and draws the waveforms.
+
+/*
+/  Copyright 2026 runner-66.
+/  Licensed under the Apache License, Version 2.0 (the "License");
+/  you may not use this file except in compliance with the License.
+/  You may obtain a copy of the License at
+/  
+/  http://www.apache.org/licenses/LICENSE-2.0
+/  
+/  Unless required by applicable law or agreed to in writing, software
+/  distributed under the License is distributed on an "AS IS" BASIS,
+/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+/  See the License for the specific language governing permissions and
+/  limitations under the License.
+*/
+
+const $ = (id) => document.getElementById(id);
+const ZOOM_SECONDS = 4; // width of the close-up view
+const PEAK_BUCKET = 64; // samples per stored waveform peak
+
+const sliders = ["speed", "pitch", "formant", "crisp", "gain"];
+const switches = ["pitchLock", "formantHold", "limiter", "loop"];
+const format = {
+  speed: (v) => `${v.toFixed(2)}x`,
+  pitch: (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} st`,
+  formant: (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} st`,
+  crisp: (v) => `${Math.round(v * 100)}%`,
+  gain: (v) => `${v.toFixed(1)} dB`,
+};
+
+let context = null;
+let node = null;
+let peaks = null;
+let length = 0;
+let position = 0;
+let playing = false;
+let dragging = false;
+let loads = 0;
+let overviewImage = null;
+let loadedName = "Choose an audio file or drop one here";
+
+async function startAudio() {
+  if (context) return;
+  const response = await fetch("bibby_web.wasm");
+  if (!response.ok) throw new Error("bibby_web.wasm is missing. Build it first, see README.md.");
+  const wasm = await response.arrayBuffer();
+  const created = new AudioContext({ latencyHint: "interactive" });
+  await created.audioWorklet.addModule("worklet.js");
+  node = new AudioWorkletNode(created, "bibby", {
+    numberOfInputs: 0,
+    outputChannelCount: [2],
+    processorOptions: { wasm },
+  });
+  node.port.onmessage = (event) => onMessage(event.data);
+  node.onprocessorerror = () => showStatus("The audio engine stopped. Reload the page.");
+  node.connect(created.destination);
+  context = created;
+}
+
+function send(message, transfer) {
+  node?.port.postMessage(message, transfer);
+}
+
+function showStatus(text) {
+  $("status").textContent = text;
+}
+
+function readSettings() {
+  const settings = {};
+  for (const id of sliders) settings[id] = Number($(id).value);
+  for (const id of switches) settings[id] = $(id).checked;
+  settings.gain = 10 ** (settings.gain / 20);
+  return settings;
+}
+
+function updateControls() {
+  $("formant").disabled = !$("formantHold").checked;
+  for (const id of sliders) {
+    document.querySelector(`output[for="${id}"]`).textContent = format[id](Number($(id).value));
+  }
+  send({ type: "settings", settings: readSettings() });
+}
+
+async function loadFile(file) {
+  const load = ++loads;
+  showStatus("");
+  $("filename").textContent = `Loading ${file.name}`;
+  try {
+    await startAudio();
+    // Decoding resamples to the context's rate, so Bibby runs with equal input and output rates
+    const audio = await context.decodeAudioData(await file.arrayBuffer());
+    if (load !== loads) return; // a newer file was picked meanwhile
+    const channels = [];
+    for (let c = 0; c < Math.min(audio.numberOfChannels, 2); c++) channels.push(audio.getChannelData(c).slice());
+    length = audio.length;
+    position = 0;
+    playing = false;
+    peaks = findPeaks(channels);
+    send({ type: "load", channels }, channels.map((c) => c.buffer));
+    updateControls();
+    $("deck").hidden = false;
+    loadedName = file.name;
+    $("filename").textContent = loadedName;
+    resize();
+  } catch (error) {
+    if (load !== loads) return;
+    $("filename").textContent = loadedName;
+    showStatus(error.name === "EncodingError" ? `Your browser cannot decode ${file.name}.` : error.message);
+  }
+}
+
+function onMessage(message) {
+  if (message.type === "state") {
+    position = message.position;
+    playing = message.playing;
+    showMeters(message);
+  } else if (message.type === "ready") {
+    $("fft").textContent = message.fftSize;
+  } else if (message.type === "error") {
+    showStatus(message.message);
+  }
+}
+
+let peakHeld = 0;
+let peakAt = 0;
+
+function showMeters(state) {
+  const now = performance.now();
+  if (state.peak >= peakHeld || now - peakAt > 1000) {
+    peakHeld = state.peak;
+    peakAt = now;
+  }
+  const db = 20 * Math.log10(peakHeld);
+  $("peak").textContent = peakHeld > 0 ? `${db.toFixed(1)} dBFS${db > 0 ? " (clipping)" : ""}` : "silent";
+  $("peak").classList.toggle("over", db > 0);
+  $("latency").textContent = `${((1000 * state.latency) / context.sampleRate).toFixed(1)} ms`;
+  $("resyncs").textContent = state.resyncs;
+  $("stalls").textContent = state.stalls;
+}
+
+function findPeaks(channels) {
+  const result = new Float32Array(Math.ceil(channels[0].length / PEAK_BUCKET));
+  for (const data of channels) {
+    for (let i = 0; i < data.length; i++) {
+      const bucket = (i / PEAK_BUCKET) | 0;
+      const value = Math.abs(data[i]);
+      if (value > result[bucket]) result[bucket] = value;
+    }
+  }
+  return result;
+}
+
+// One column per device pixel, covering the samples from `from` to `to`
+function drawWave(g, width, height, from, to, color) {
+  g.fillStyle = color;
+  const perPixel = (to - from) / width;
+  for (let x = 0; x < width; x++) {
+    const first = Math.floor((from + x * perPixel) / PEAK_BUCKET);
+    const last = Math.max(first + 1, Math.floor((from + (x + 1) * perPixel) / PEAK_BUCKET));
+    let value = 0;
+    for (let i = Math.max(first, 0); i < Math.min(last, peaks.length); i++) value = Math.max(value, peaks[i]);
+    const h = Math.min(value, 1) * (height - 8);
+    if (h > 0) g.fillRect(x, (height - h) / 2, 1, Math.max(h, 1));
+  }
+}
+
+function resize() {
+  if (!peaks) return;
+  for (const id of ["zoom", "overview"]) {
+    const canvas = $(id);
+    canvas.width = Math.round(canvas.clientWidth * devicePixelRatio);
+    canvas.height = Math.round(canvas.clientHeight * devicePixelRatio);
+  }
+  overviewImage = new OffscreenCanvas($("overview").width, $("overview").height);
+  drawWave(overviewImage.getContext("2d"), overviewImage.width, overviewImage.height, 0, length, "#6b7682");
+}
+
+function formatTime(samples) {
+  const seconds = Math.max(samples, 0) / context.sampleRate;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}:${(seconds % 60).toFixed(1).padStart(4, "0")}`;
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  if (!peaks) return;
+
+  const zoom = $("zoom");
+  const z = zoom.getContext("2d");
+  const span = ZOOM_SECONDS * context.sampleRate;
+  z.clearRect(0, 0, zoom.width, zoom.height);
+  drawWave(z, zoom.width, zoom.height, position - span / 2, position + span / 2, "#5ec8a8");
+  z.fillStyle = "#fff";
+  z.fillRect(zoom.width / 2 - 1, 0, 2, zoom.height);
+
+  const overview = $("overview");
+  const o = overview.getContext("2d");
+  o.clearRect(0, 0, overview.width, overview.height);
+  o.drawImage(overviewImage, 0, 0);
+  o.fillStyle = "#fff";
+  o.fillRect((Math.min(position / length, 1) * overview.width) - 1, 0, 2, overview.height);
+
+  $("play").textContent = playing ? "Pause" : "Play";
+  $("time").textContent = `${formatTime(Math.min(position, length))} / ${formatTime(length)}`;
+}
+
+function togglePlay() {
+  if (!peaks) return;
+  context.resume();
+  playing = !playing;
+  send({ type: playing ? "play" : "pause" });
+}
+
+// `target` maps a pointer event to an input position. A drag scrubs towards it.
+function scrubOn(canvas, begin, target, click) {
+  canvas.addEventListener("pointerdown", (down) => {
+    if (dragging || down.button !== 0) return;
+    dragging = true;
+    context.resume();
+    canvas.setPointerCapture(down.pointerId);
+    const origin = begin(down);
+    let moved = false;
+    if (!click) send({ type: "scrub", position: target(down, origin) });
+    const move = (event) => {
+      if (!moved && click && Math.abs(event.clientX - down.clientX) < 4) return;
+      moved = true;
+      send({ type: "scrub", position: target(event, origin) });
+    };
+    const end = (event) => {
+      canvas.removeEventListener("pointermove", move);
+      canvas.removeEventListener("pointerup", end);
+      canvas.removeEventListener("pointercancel", end);
+      dragging = false;
+      if (click && !moved && event.type === "pointerup") send({ type: "seek", position: target(event, origin) });
+      else send({ type: "scrub", position: null });
+    };
+    canvas.addEventListener("pointermove", move);
+    canvas.addEventListener("pointerup", end);
+    canvas.addEventListener("pointercancel", end);
+  });
+}
+
+// Close-up: the record moves with the pointer, so dragging right goes back in time
+scrubOn(
+  $("zoom"),
+  (down) => ({ x: down.clientX, position }),
+  (event, origin) =>
+    origin.position - ((event.clientX - origin.x) / $("zoom").clientWidth) * ZOOM_SECONDS * context.sampleRate,
+  false,
+);
+
+// Whole track: the playhead chases the pointer
+scrubOn(
+  $("overview"),
+  () => null,
+  (event) => {
+    const box = $("overview").getBoundingClientRect();
+    return Math.min(Math.max((event.clientX - box.left) / box.width, 0), 1) * length;
+  },
+  true,
+);
+
+for (const id of [...sliders, ...switches]) $(id).addEventListener("input", updateControls);
+for (const id of sliders) {
+  $(id).addEventListener("dblclick", () => {
+    $(id).value = $(id).defaultValue;
+    updateControls();
+  });
+}
+$("reset").addEventListener("click", () => {
+  for (const id of sliders) $(id).value = $(id).defaultValue;
+  for (const id of switches) $(id).checked = $(id).defaultChecked;
+  updateControls();
+});
+$("play").addEventListener("click", togglePlay);
+document.addEventListener("keydown", (event) => {
+  if (event.code !== "Space" || event.repeat || event.target.matches("button, input[type=checkbox], input[type=file]"))
+    return;
+  event.preventDefault();
+  togglePlay();
+});
+
+$("file").addEventListener("change", () => {
+  if ($("file").files[0]) loadFile($("file").files[0]);
+  $("file").value = "";
+});
+// Accept a drop anywhere, so a near miss does not make the browser open the file
+document.addEventListener("dragover", (event) => {
+  event.preventDefault();
+  $("drop").classList.add("over");
+});
+document.addEventListener("dragleave", (event) => {
+  if (!event.relatedTarget) $("drop").classList.remove("over");
+});
+document.addEventListener("drop", (event) => {
+  event.preventDefault();
+  $("drop").classList.remove("over");
+  if (event.dataTransfer.files[0]) loadFile(event.dataTransfer.files[0]);
+});
+
+addEventListener("resize", resize);
+updateControls();
+requestAnimationFrame(draw);
