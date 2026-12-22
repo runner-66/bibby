@@ -60,6 +60,15 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: web
       - run: npm test --prefix web
+      - name: Collect the demo page
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir site
+          cp web/index.html web/style.css web/app.js web/worklet.js build-wasm/bibby_web.wasm site/
+      - uses: actions/upload-pages-artifact@v5.0.1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: site
 
   windows:
     runs-on: windows-latest
@@ -68,3 +77,22 @@ jobs:
       - run: cmake -B build -A x64 -DBIBBY_BUILD_SHARED=ON
       - run: cmake --build build --config Release
       - run: build/Release/bibby_tests.exe
+
+  # Publishes the demo to GitHub Pages once everything above has passed on main. The repository's
+  # Settings > Pages > Source has to be set to "GitHub Actions".
+  pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, linux, sanitizers, web, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5.0.1

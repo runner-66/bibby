@@ -30,7 +30,7 @@ for their first 30 ms. See [docs/design.md](docs/design.md).
 
 ## Try it in a browser
 
-With [Emscripten](https://emscripten.org) installed:
+The demo is online at https://runner-66.github.io/bibby/. To run it yourself, with [Emscripten](https://emscripten.org) installed:
 
 ```sh
 emcmake cmake -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
