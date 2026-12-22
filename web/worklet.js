@@ -29,6 +29,12 @@ class BibbyProcessor extends AudioWorkletProcessor {
     });
     this.wasm = instance.exports;
     this.wasm._initialize?.();
+    // Views and messages are made once, so the audio thread creates no garbage of its own. The wasm
+    // memory cannot grow, so the views stay valid.
+    this.floats = new Float32Array(this.wasm.memory.buffer);
+    this.words = new Uint32Array(this.wasm.memory.buffer);
+    this.outputs = [this.wasm.web_output(0) / 4, this.wasm.web_output(1) / 4];
+    this.state = { type: "state", position: 0, playing: false, peak: 0, latency: 0, resyncs: 0, stalls: 0 };
 
     this.source = 0;
     this.track = null;
@@ -126,16 +132,16 @@ class BibbyProcessor extends AudioWorkletProcessor {
   // The engine's input callback. frames < 0 reads backwards from pos.
   fill(pos, frames, chans) {
     const count = Math.abs(frames);
-    const memory = this.wasm.memory.buffer;
-    const pointers = new Uint32Array(memory, chans, this.track.length);
+    const step = frames < 0 ? -1 : 1;
+    const heap = this.floats;
     for (let c = 0; c < this.track.length; c++) {
       const input = this.track[c];
-      const out = new Float32Array(memory, pointers[c], count);
-      if (frames >= 0 && pos >= 0 && pos + count <= input.length) {
-        out.set(input.subarray(pos, pos + count));
+      const out = this.words[chans / 4 + c] / 4;
+      // Sample by sample: subarray() would make a new object on every call
+      if (pos >= 0 && pos < input.length && pos + step * (count - 1) >= 0 && pos + step * (count - 1) < input.length) {
+        for (let i = 0; i < count; i++) heap[out + i] = input[pos + i * step];
       } else {
-        const step = frames < 0 ? -1 : 1;
-        for (let i = 0; i < count; i++) out[i] = input[pos + i * step] ?? 0;
+        for (let i = 0; i < count; i++) heap[out + i] = input[pos + i * step] ?? 0;
       }
     }
   }
@@ -166,16 +172,15 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.wasm.bibby_set_crisp(this.source, s.crisp);
     this.position = this.wasm.web_process(this.source, QUANTUM);
 
-    const memory = this.wasm.memory.buffer;
     const step = 1 / (0.005 * sampleRate); // 5 ms fades for play, pause and a held platter
     const start = this.gate;
     for (let c = 0; c < output.length; c++) {
       const from = Math.min(c, this.track.length - 1);
-      const rendered = new Float32Array(memory, this.wasm.web_output(from), QUANTUM);
+      const rendered = this.outputs[from];
       let gate = start;
       for (let i = 0; i < QUANTUM; i++) {
         gate += Math.min(Math.max(level - gate, -step), step);
-        const sample = rendered[i] * gate * s.gain;
+        const sample = this.floats[rendered + i] * gate * s.gain;
         output[c][i] = sample;
         this.peak = Math.max(this.peak, Math.abs(sample));
       }
@@ -193,15 +198,14 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.sinceReport += QUANTUM;
     if (!this.source || this.sinceReport < sampleRate / 60) return;
     this.sinceReport = 0;
-    this.port.postMessage({
-      type: "state",
-      position: this.position,
-      playing: this.playing,
-      peak: this.peak,
-      latency: this.wasm.bibby_latency(this.source),
-      resyncs: this.wasm.web_stat(this.source, 0),
-      stalls: this.wasm.web_stat(this.source, 1),
-    });
+    const state = this.state;
+    state.position = this.position;
+    state.playing = this.playing;
+    state.peak = this.peak;
+    state.latency = this.wasm.bibby_latency(this.source);
+    state.resyncs = this.wasm.web_stat(this.source, 0);
+    state.stalls = this.wasm.web_stat(this.source, 1);
+    this.port.postMessage(state);
     this.peak = 0;
   }
 }

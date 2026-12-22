@@ -122,6 +122,21 @@ test("jumps and scrubs", async () => {
   assert.equal(await text("stalls"), "0");
 });
 
+test("changes the audio buffer without losing the place", async () => {
+  const before = await seconds();
+  await page.selectOption("#buffer", "0.2");
+  await until(() => parseInt(document.getElementById("bufferTime").textContent, 10) > 100);
+  assert.ok(Math.abs((await seconds()) - before) < 0.2);
+  assert.equal(await text("play"), "Play");
+
+  await page.click("#play");
+  await page.selectOption("#buffer", "interactive");
+  await until(() => parseInt(document.getElementById("bufferTime").textContent, 10) < 50);
+  await until(() => document.getElementById("play").textContent === "Pause");
+  await until((from) => document.getElementById("time").textContent !== from, await text("time"));
+  await page.click("#play");
+});
+
 test("reports a file it cannot decode", async () => {
   await page.setInputFiles("#file", { name: "bad.wav", mimeType: "audio/wav", buffer: Buffer.from("nope") });
   await until(() => document.getElementById("status").textContent !== "");

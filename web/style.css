@@ -50,7 +50,8 @@ canvas {
 #zoom:active { cursor: grabbing; }
 #overview { height: 72px; cursor: pointer; }
 
-button {
+button,
+select {
   padding: 6px 16px;
   border: 1px solid var(--line);
   border-radius: 6px;

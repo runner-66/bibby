@@ -31,6 +31,9 @@ const format = {
 
 let context = null;
 let node = null;
+let wasm = null;
+let track = null; // the decoded file, kept so that a new audio context can be given it again
+let audioTask = Promise.resolve();
 let peaks = null;
 let length = 0;
 let position = 0;
@@ -40,12 +43,25 @@ let loads = 0;
 let overviewImage = null;
 let loadedName = "Choose an audio file or drop one here";
 
-async function startAudio() {
+// Everything that creates, loads or replaces the audio context takes its turn here
+function queueAudio(task) {
+  audioTask = audioTask.then(task).catch((error) => showStatus(error.message));
+}
+
+// A bigger buffer gives a slow block more time, and makes every change take that much longer to be heard
+function latencyHint() {
+  const value = $("buffer").value;
+  return value === "interactive" ? value : Number(value);
+}
+
+async function startAudio(sampleRate) {
   if (context) return;
-  const response = await fetch("bibby_web.wasm");
-  if (!response.ok) throw new Error("bibby_web.wasm is missing. Build it first, see README.md.");
-  const wasm = await response.arrayBuffer();
-  const created = new AudioContext({ latencyHint: "interactive" });
+  if (!wasm) {
+    const response = await fetch("bibby_web.wasm");
+    if (!response.ok) throw new Error("bibby_web.wasm is missing. Build it first, see README.md.");
+    wasm = await response.arrayBuffer();
+  }
+  const created = new AudioContext({ latencyHint: latencyHint(), sampleRate });
   await created.audioWorklet.addModule("worklet.js");
   node = new AudioWorkletNode(created, "bibby", {
     numberOfInputs: 0,
@@ -56,6 +72,30 @@ async function startAudio() {
   node.onprocessorerror = () => showStatus("The audio engine stopped. Reload the page.");
   node.connect(created.destination);
   context = created;
+  // The reported size settles once the context runs
+  $("bufferTime").textContent = "";
+}
+
+function sendTrack() {
+  const channels = [];
+  for (let c = 0; c < Math.min(track.numberOfChannels, 2); c++) channels.push(track.getChannelData(c).slice());
+  send({ type: "load", channels }, channels.map((c) => c.buffer));
+  updateControls();
+}
+
+// The buffer size is fixed when a context is made, so changing it takes a new one
+async function replaceAudio() {
+  if (!context && !track) return;
+  const resume = { position, playing, sampleRate: track?.sampleRate ?? context.sampleRate };
+  if (node) node.port.onmessage = null;
+  await context?.close();
+  context = node = null;
+  await startAudio(resume.sampleRate);
+  if (!track) return;
+  sendTrack();
+  send({ type: "seek", position: resume.position });
+  if (resume.playing) send({ type: "play" });
+  context.resume();
 }
 
 function send(message, transfer) {
@@ -82,23 +122,21 @@ function updateControls() {
   send({ type: "settings", settings: readSettings() });
 }
 
-async function loadFile(file) {
-  const load = ++loads;
+async function loadFile(file, load) {
+  if (load !== loads) return; // a newer file was picked meanwhile
   showStatus("");
   $("filename").textContent = `Loading ${file.name}`;
   try {
     await startAudio();
     // Decoding resamples to the context's rate, so Bibby runs with equal input and output rates
     const audio = await context.decodeAudioData(await file.arrayBuffer());
-    if (load !== loads) return; // a newer file was picked meanwhile
-    const channels = [];
-    for (let c = 0; c < Math.min(audio.numberOfChannels, 2); c++) channels.push(audio.getChannelData(c).slice());
+    if (load !== loads) return;
+    track = audio;
     length = audio.length;
     position = 0;
     playing = false;
-    peaks = findPeaks(channels);
-    send({ type: "load", channels }, channels.map((c) => c.buffer));
-    updateControls();
+    sendTrack();
+    peaks = findPeaks(audio);
     $("deck").hidden = false;
     loadedName = file.name;
     $("filename").textContent = loadedName;
@@ -108,6 +146,11 @@ async function loadFile(file) {
     $("filename").textContent = loadedName;
     showStatus(error.name === "EncodingError" ? `Your browser cannot decode ${file.name}.` : error.message);
   }
+}
+
+function openFile(file) {
+  const load = ++loads;
+  queueAudio(() => loadFile(file, load));
 }
 
 function onMessage(message) {
@@ -137,11 +180,13 @@ function showMeters(state) {
   $("latency").textContent = `${((1000 * state.latency) / context.sampleRate).toFixed(1)} ms`;
   $("resyncs").textContent = state.resyncs;
   $("stalls").textContent = state.stalls;
+  if (context.baseLatency) $("bufferTime").textContent = `${Math.round(1000 * context.baseLatency)} ms`;
 }
 
-function findPeaks(channels) {
-  const result = new Float32Array(Math.ceil(channels[0].length / PEAK_BUCKET));
-  for (const data of channels) {
+function findPeaks(audio) {
+  const result = new Float32Array(Math.ceil(audio.length / PEAK_BUCKET));
+  for (let c = 0; c < Math.min(audio.numberOfChannels, 2); c++) {
+    const data = audio.getChannelData(c);
     for (let i = 0; i < data.length; i++) {
       const bucket = (i / PEAK_BUCKET) | 0;
       const value = Math.abs(data[i]);
@@ -177,7 +222,7 @@ function resize() {
 }
 
 function formatTime(samples) {
-  const seconds = Math.max(samples, 0) / context.sampleRate;
+  const seconds = Math.max(samples, 0) / track.sampleRate;
   const minutes = Math.floor(seconds / 60);
   return `${minutes}:${(seconds % 60).toFixed(1).padStart(4, "0")}`;
 }
@@ -188,7 +233,7 @@ function draw() {
 
   const zoom = $("zoom");
   const z = zoom.getContext("2d");
-  const span = ZOOM_SECONDS * context.sampleRate;
+  const span = ZOOM_SECONDS * track.sampleRate;
   z.clearRect(0, 0, zoom.width, zoom.height);
   drawWave(z, zoom.width, zoom.height, position - span / 2, position + span / 2, "#5ec8a8");
   z.fillStyle = "#fff";
@@ -206,7 +251,7 @@ function draw() {
 }
 
 function togglePlay() {
-  if (!peaks) return;
+  if (!peaks || !context) return;
   context.resume();
   playing = !playing;
   send({ type: playing ? "play" : "pause" });
@@ -217,7 +262,7 @@ function scrubOn(canvas, begin, target, click) {
   canvas.addEventListener("pointerdown", (down) => {
     if (dragging || down.button !== 0) return;
     dragging = true;
-    context.resume();
+    context?.resume();
     canvas.setPointerCapture(down.pointerId);
     const origin = begin(down);
     let moved = false;
@@ -246,7 +291,7 @@ scrubOn(
   $("zoom"),
   (down) => ({ x: down.clientX, position }),
   (event, origin) =>
-    origin.position - ((event.clientX - origin.x) / $("zoom").clientWidth) * ZOOM_SECONDS * context.sampleRate,
+    origin.position - ((event.clientX - origin.x) / $("zoom").clientWidth) * ZOOM_SECONDS * track.sampleRate,
   false,
 );
 
@@ -274,15 +319,16 @@ $("reset").addEventListener("click", () => {
   updateControls();
 });
 $("play").addEventListener("click", togglePlay);
+$("buffer").addEventListener("change", () => queueAudio(replaceAudio));
 document.addEventListener("keydown", (event) => {
-  if (event.code !== "Space" || event.repeat || event.target.matches("button, input[type=checkbox], input[type=file]"))
+  if (event.code !== "Space" || event.repeat || event.target.matches("button, select, input[type=checkbox], input[type=file]"))
     return;
   event.preventDefault();
   togglePlay();
 });
 
 $("file").addEventListener("change", () => {
-  if ($("file").files[0]) loadFile($("file").files[0]);
+  if ($("file").files[0]) openFile($("file").files[0]);
   $("file").value = "";
 });
 // Accept a drop anywhere, so a near miss does not make the browser open the file
@@ -296,7 +342,7 @@ document.addEventListener("dragleave", (event) => {
 document.addEventListener("drop", (event) => {
   event.preventDefault();
   $("drop").classList.remove("over");
-  if (event.dataTransfer.files[0]) loadFile(event.dataTransfer.files[0]);
+  if (event.dataTransfer.files[0]) openFile(event.dataTransfer.files[0]);
 });
 
 addEventListener("resize", resize);
