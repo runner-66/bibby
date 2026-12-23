@@ -16,7 +16,8 @@
 */
 
 const $ = (id) => document.getElementById(id);
-const ZOOM_SECONDS = 4; // width of the close-up view
+const ZOOM_MIN = 0.05; // seconds across the close-up view
+const ZOOM_MAX = 60;
 const PEAK_BUCKET = 64; // samples per stored waveform peak
 
 const sliders = ["speed", "pitch", "formant", "crisp", "gain"];
@@ -36,7 +37,11 @@ let track = null; // the decoded file, kept so that a new audio context can be g
 let audioTask = Promise.resolve();
 let peaks = null;
 let length = 0;
-let position = 0;
+let position = 0; // where the engine is, as last reported
+let shown = 0; // where the output is right now, which is what the waveforms centre on
+let zoomSeconds = 4;
+let channels = []; // the decoded samples, for drawing a close-up from the real samples
+const reports = []; // recent {time, position} from the worklet, oldest first
 let playing = false;
 let dragging = false;
 let loads = 0;
@@ -76,10 +81,10 @@ async function startAudio(sampleRate) {
   $("bufferTime").textContent = "";
 }
 
-function sendTrack() {
-  const channels = [];
-  for (let c = 0; c < Math.min(track.numberOfChannels, 2); c++) channels.push(track.getChannelData(c).slice());
-  send({ type: "load", channels }, channels.map((c) => c.buffer));
+function sendTrack(start = 0) {
+  const copies = [];
+  for (let c = 0; c < Math.min(track.numberOfChannels, 2); c++) copies.push(track.getChannelData(c).slice());
+  send({ type: "load", channels: copies, position: start }, copies.map((c) => c.buffer));
   updateControls();
 }
 
@@ -88,12 +93,12 @@ async function replaceAudio() {
   if (!context && !track) return;
   const resume = { position, playing, sampleRate: track?.sampleRate ?? context.sampleRate };
   if (node) node.port.onmessage = null;
+  reports.length = 0;
   await context?.close();
   context = node = null;
   await startAudio(resume.sampleRate);
   if (!track) return;
-  sendTrack();
-  send({ type: "seek", position: resume.position });
+  sendTrack(resume.position);
   if (resume.playing) send({ type: "play" });
   context.resume();
 }
@@ -132,6 +137,9 @@ async function loadFile(file, load) {
     const audio = await context.decodeAudioData(await file.arrayBuffer());
     if (load !== loads) return;
     track = audio;
+    channels = [];
+    for (let c = 0; c < Math.min(audio.numberOfChannels, 2); c++) channels.push(audio.getChannelData(c));
+    reports.length = 0;
     length = audio.length;
     position = 0;
     playing = false;
@@ -157,6 +165,8 @@ function onMessage(message) {
   if (message.type === "state") {
     position = message.position;
     playing = message.playing;
+    reports.push({ time: message.time, position: message.position });
+    if (reports.length > 64) reports.shift();
     showMeters(message);
   } else if (message.type === "ready") {
     $("fft").textContent = message.fftSize;
@@ -196,16 +206,27 @@ function findPeaks(audio) {
   return result;
 }
 
+// The largest sample in [from, to). Whole stretches come from the stored peaks, short ones from the samples.
+function columnPeak(from, to) {
+  const first = Math.max(Math.floor(from), 0);
+  const last = Math.min(Math.max(Math.ceil(to), first + 1), length);
+  let value = 0;
+  if (last - first < PEAK_BUCKET) {
+    for (const data of channels) for (let i = first; i < last; i++) value = Math.max(value, Math.abs(data[i]));
+  } else {
+    const end = Math.min(Math.ceil(last / PEAK_BUCKET), peaks.length);
+    for (let i = Math.floor(first / PEAK_BUCKET); i < end; i++) value = Math.max(value, peaks[i]);
+  }
+  return value;
+}
+
 // One column per device pixel, covering the samples from `from` to `to`
 function drawWave(g, width, height, from, to, color) {
   g.fillStyle = color;
   const perPixel = (to - from) / width;
   for (let x = 0; x < width; x++) {
-    const first = Math.floor((from + x * perPixel) / PEAK_BUCKET);
-    const last = Math.max(first + 1, Math.floor((from + (x + 1) * perPixel) / PEAK_BUCKET));
-    let value = 0;
-    for (let i = Math.max(first, 0); i < Math.min(last, peaks.length); i++) value = Math.max(value, peaks[i]);
-    const h = Math.min(value, 1) * (height - 8);
+    const start = from + x * perPixel;
+    const h = Math.min(columnPeak(start, start + perPixel), 1) * (height - 8);
     if (h > 0) g.fillRect(x, (height - h) / 2, 1, Math.max(h, 1));
   }
 }
@@ -227,15 +248,37 @@ function formatTime(samples) {
   return `${minutes}:${(seconds % 60).toFixed(1).padStart(4, "0")}`;
 }
 
+// The position of the sound coming out of the speakers now. The worklet reports in bursts when the audio buffer
+// is big, so each report carries the audio time it is for, and the page looks up where the output is on that clock.
+function displayedPosition() {
+  const latest = reports.at(-1);
+  if (!latest || context?.state !== "running") return position;
+  const stamp = context.getOutputTimestamp();
+  if (!stamp.contextTime) return latest.position;
+  const heard = stamp.contextTime + (performance.now() - stamp.performanceTime) / 1000;
+  if (heard >= latest.time) return latest.position;
+  for (let i = reports.length - 2; i >= 0; i--) {
+    const before = reports[i];
+    if (before.time > heard) continue;
+    const after = reports[i + 1];
+    const jump = Math.abs(after.position - before.position) > 12 * (after.time - before.time) * context.sampleRate;
+    if (jump) return before.position; // a seek or a loop: no sweeping across the track
+    return before.position + ((after.position - before.position) * (heard - before.time)) / (after.time - before.time);
+  }
+  return reports[0].position;
+}
+
 function draw() {
   requestAnimationFrame(draw);
   if (!peaks) return;
+  shown = displayedPosition();
 
   const zoom = $("zoom");
+  zoom.dataset.position = Math.round(shown);
   const z = zoom.getContext("2d");
-  const span = ZOOM_SECONDS * track.sampleRate;
+  const span = zoomSeconds * track.sampleRate;
   z.clearRect(0, 0, zoom.width, zoom.height);
-  drawWave(z, zoom.width, zoom.height, position - span / 2, position + span / 2, "#5ec8a8");
+  drawWave(z, zoom.width, zoom.height, shown - span / 2, shown + span / 2, "#5ec8a8");
   z.fillStyle = "#fff";
   z.fillRect(zoom.width / 2 - 1, 0, 2, zoom.height);
 
@@ -244,10 +287,10 @@ function draw() {
   o.clearRect(0, 0, overview.width, overview.height);
   o.drawImage(overviewImage, 0, 0);
   o.fillStyle = "#fff";
-  o.fillRect((Math.min(position / length, 1) * overview.width) - 1, 0, 2, overview.height);
+  o.fillRect(Math.min(shown / length, 1) * overview.width - 1, 0, 2, overview.height);
 
   $("play").textContent = playing ? "Pause" : "Play";
-  $("time").textContent = `${formatTime(Math.min(position, length))} / ${formatTime(length)}`;
+  $("time").textContent = `${formatTime(Math.min(shown, length))} / ${formatTime(length)}`;
 }
 
 function togglePlay() {
@@ -257,8 +300,9 @@ function togglePlay() {
   send({ type: playing ? "play" : "pause" });
 }
 
-// `target` maps a pointer event to an input position. A drag scrubs towards it.
-function scrubOn(canvas, begin, target, click) {
+// `target` maps a pointer event to an input position. A drag scrubs towards it, and `slack` is how many samples
+// one pixel of the canvas is worth, which the pointer has to move before the engine follows.
+function scrubOn(canvas, begin, target, slack, click) {
   canvas.addEventListener("pointerdown", (down) => {
     if (dragging || down.button !== 0) return;
     dragging = true;
@@ -266,11 +310,12 @@ function scrubOn(canvas, begin, target, click) {
     canvas.setPointerCapture(down.pointerId);
     const origin = begin(down);
     let moved = false;
-    if (!click) send({ type: "scrub", position: target(down, origin) });
+    const scrub = (event) => send({ type: "scrub", position: target(event, origin), slack: slack(origin) });
+    if (!click) scrub(down);
     const move = (event) => {
       if (!moved && click && Math.abs(event.clientX - down.clientX) < 4) return;
       moved = true;
-      send({ type: "scrub", position: target(event, origin) });
+      scrub(event);
     };
     const end = (event) => {
       canvas.removeEventListener("pointermove", move);
@@ -289,9 +334,10 @@ function scrubOn(canvas, begin, target, click) {
 // Close-up: the record moves with the pointer, so dragging right goes back in time
 scrubOn(
   $("zoom"),
-  (down) => ({ x: down.clientX, position }),
+  (down) => ({ x: down.clientX, position, span: zoomSeconds }), // the span at the start, so a zoom mid-drag does not jump
   (event, origin) =>
-    origin.position - ((event.clientX - origin.x) / $("zoom").clientWidth) * ZOOM_SECONDS * track.sampleRate,
+    origin.position - ((event.clientX - origin.x) / $("zoom").clientWidth) * origin.span * track.sampleRate,
+  (origin) => (origin.span * track.sampleRate) / $("zoom").clientWidth,
   false,
 );
 
@@ -303,8 +349,32 @@ scrubOn(
     const box = $("overview").getBoundingClientRect();
     return Math.min(Math.max((event.clientX - box.left) / box.width, 0), 1) * length;
   },
+  () => length / $("overview").clientWidth,
   true,
 );
+
+function setZoom(seconds) {
+  zoomSeconds = Math.min(Math.max(seconds, ZOOM_MIN), ZOOM_MAX);
+  $("zoomSpan").textContent =
+    zoomSeconds < 1 ? `${Math.round(zoomSeconds * 1000)} ms` : `${zoomSeconds.toFixed(zoomSeconds < 10 ? 1 : 0)} s`;
+  $("zoomIn").disabled = zoomSeconds <= ZOOM_MIN;
+  $("zoomOut").disabled = zoomSeconds >= ZOOM_MAX;
+}
+
+// Ctrl and scroll over the close-up zooms it. A trackpad pinch arrives the same way.
+$("zoom").addEventListener(
+  "wheel",
+  (event) => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+    setZoom(zoomSeconds * Math.exp(event.deltaY * unit * 0.002));
+  },
+  { passive: false },
+);
+$("zoomIn").addEventListener("click", () => setZoom(zoomSeconds / 1.5));
+$("zoomOut").addEventListener("click", () => setZoom(zoomSeconds * 1.5));
+setZoom(zoomSeconds);
 
 for (const id of [...sliders, ...switches]) $(id).addEventListener("input", updateControls);
 for (const id of sliders) {

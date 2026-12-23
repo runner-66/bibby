@@ -19,6 +19,7 @@
 const QUANTUM = 128;
 const MAX_SPEED = 8;
 const SCRUB_TIME = 0.04; // seconds the playhead takes to close most of the gap to the pointer
+const HOLD_TIME = 0.001; // closer than this to the pointer (seconds of audio), the platter counts as held still
 
 class BibbyProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -34,7 +35,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.floats = new Float32Array(this.wasm.memory.buffer);
     this.words = new Uint32Array(this.wasm.memory.buffer);
     this.outputs = [this.wasm.web_output(0) / 4, this.wasm.web_output(1) / 4];
-    this.state = { type: "state", position: 0, playing: false, peak: 0, latency: 0, resyncs: 0, stalls: 0 };
+    this.state = { type: "state", position: 0, time: 0, playing: false, peak: 0, latency: 0, resyncs: 0, stalls: 0 };
 
     this.source = 0;
     this.track = null;
@@ -56,13 +57,48 @@ class BibbyProcessor extends AudioWorkletProcessor {
       gain: 0.7,
       loop: true,
     };
+    this.warmUp();
     this.port.onmessage = (event) => this.onMessage(event.data);
+  }
+
+  // V8 runs wasm from a quick first compile and swaps in optimised code once a function has run for a while. A
+  // cold engine made the first block after play take 13 to 18 ms in Node, against 2.9 ms of audio. So every
+  // path runs here once, on a made-up signal, before a track can play. It takes about 75 ms on a desktop.
+  warmUp() {
+    const length = sampleRate;
+    let seed = 1;
+    const signal = Float32Array.from({ length }, (_, i) => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return 0.3 * Math.sin(i * 0.05) + 0.2 * (seed / 2 ** 32 - 0.5);
+    });
+    this.track = [signal, signal];
+    this.length = length;
+    const source = this.wasm.web_create(2, sampleRate, 512);
+    if (!source) return;
+    // speed, pitch lock, pitch, formant hold, formant, crisp, limiter
+    const decks = [
+      [1, true, 0, false, 0, 0, 0],
+      [0.8, true, 3, true, 0, 1, 0.98],
+      [-1.3, true, -5, true, 4, 0.5, 0],
+      [0, true, 0, false, 0, 0, 0],
+      [2.5, false, 0, false, 0, 0, 0],
+    ];
+    for (const [speed, lock, pitch, hold, formant, crisp, limiter] of decks) {
+      this.wasm.bibby_set_limiter(source, limiter);
+      this.wasm.bibby_seek(source, length / 2);
+      this.wasm.bibby_set_deck(source, speed, lock, pitch, hold, formant);
+      this.wasm.bibby_set_crisp(source, crisp);
+      for (let n = 0; n < 24; n++) this.wasm.web_process(source, QUANTUM);
+    }
+    this.wasm.bibby_destroy(source);
+    this.track = null;
+    this.length = 0;
   }
 
   onMessage(message) {
     switch (message.type) {
       case "load":
-        this.load(message.channels);
+        this.load(message.channels, message.position ?? 0);
         break;
       case "settings": {
         const limiterChanged = message.settings.limiter !== this.settings.limiter;
@@ -85,12 +121,12 @@ class BibbyProcessor extends AudioWorkletProcessor {
         this.seek(message.position);
         break;
       case "scrub":
-        this.scrubTarget = message.position === null ? null : this.clamp(message.position);
+        this.scrub(message.position, message.slack ?? 0);
         break;
     }
   }
 
-  load(channels) {
+  load(channels, start) {
     if (this.source) this.wasm.bibby_destroy(this.source);
     this.track = channels;
     this.length = channels[0].length;
@@ -104,7 +140,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
       return;
     }
     this.applyLimiter();
-    this.seek(0);
+    this.seek(start);
     this.port.postMessage({
       type: "ready",
       fftSize: this.wasm.bibby_fft_size(this.source),
@@ -113,6 +149,19 @@ class BibbyProcessor extends AudioWorkletProcessor {
 
   applyLimiter() {
     this.wasm.bibby_set_limiter(this.source, this.settings.limiter ? 0.98 : 0);
+  }
+
+  // The pointer has to move more than `slack` samples (about a pixel) before the target follows. A wobble of the
+  // hand, or of a touch screen, then cannot flip the direction, and every flip would be a resync.
+  scrub(position, slack) {
+    if (position === null) {
+      this.scrubTarget = null;
+      return;
+    }
+    const target = this.clamp(position);
+    if (this.scrubTarget === null) this.scrubTarget = target;
+    else if (target > this.scrubTarget + slack) this.scrubTarget = target - slack;
+    else if (target < this.scrubTarget - slack) this.scrubTarget = target + slack;
   }
 
   clamp(position) {
@@ -158,17 +207,23 @@ class BibbyProcessor extends AudioWorkletProcessor {
   render(output, running, scrubbing) {
     const s = this.settings;
     let speed = s.speed;
+    let pitchLock = s.pitchLock;
     let level = running ? 1 : 0;
     if (scrubbing) {
       // Turn the distance to the pointer into a platter speed, as a jog wheel would
-      speed = (this.scrubTarget - this.position) / (sampleRate * SCRUB_TIME);
-      speed = Math.min(Math.max(speed, -MAX_SPEED), MAX_SPEED);
-      if (Math.abs(speed) < 0.005) speed = 0;
-      // A platter held still is silent. Without this Bibby holds the sound as a drone.
-      level = Math.min(Math.abs(speed) / 0.1, 1);
+      const gap = this.scrubTarget - this.position;
+      if (Math.abs(gap) < HOLD_TIME * sampleRate) {
+        // Held still: Bibby freezes and keeps sounding the slice under the playhead. With the pitch lock off
+        // a freeze would drop three octaves, so a held platter always sounds at the source pitch.
+        speed = 0;
+        pitchLock = true;
+      } else {
+        speed = Math.min(Math.max(gap / (sampleRate * SCRUB_TIME), -MAX_SPEED), MAX_SPEED);
+      }
+      level = 1;
     }
 
-    this.wasm.bibby_set_deck(this.source, speed, s.pitchLock, s.pitch, s.formantHold, s.formant);
+    this.wasm.bibby_set_deck(this.source, speed, pitchLock, s.pitch, s.formantHold, s.formant);
     this.wasm.bibby_set_crisp(this.source, s.crisp);
     this.position = this.wasm.web_process(this.source, QUANTUM);
 
@@ -200,6 +255,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.sinceReport = 0;
     const state = this.state;
     state.position = this.position;
+    state.time = currentTime + QUANTUM / sampleRate; // when this position reaches the output, in context time
     state.playing = this.playing;
     state.peak = this.peak;
     state.latency = this.wasm.bibby_latency(this.source);

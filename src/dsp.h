@@ -45,8 +45,13 @@ constexpr double kInvTwoPi = 1.0 / kTwoPi;
 // floor(y) for |y| < 2^31
 inline double floorI(double y)
 {
+#ifdef __wasm__
+    // wasm has a floor instruction. The truncation below made the phase step about 60% slower in V8.
+    return __builtin_floor(y);
+#else
     const double n = (double)(int)y;
     return n - (n > y ? 1.0 : 0.0);
+#endif
 }
 
 // x wrapped to [-pi, pi)

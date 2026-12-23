@@ -19,7 +19,12 @@
 
     <section id="deck" hidden>
       <canvas id="zoom" role="img" aria-label="Close-up waveform. Drag to scratch."></canvas>
-      <p class="hint">Drag the close-up like a record. Hold still and it goes quiet.</p>
+      <div class="zoombar">
+        <p class="hint">Drag it like a record. Ctrl and scroll to zoom.</p>
+        <button id="zoomOut" type="button" aria-label="Zoom out">-</button>
+        <output id="zoomSpan"></output>
+        <button id="zoomIn" type="button" aria-label="Zoom in">+</button>
+      </div>
       <canvas id="overview" role="img" aria-label="Whole track. Click to jump, drag to scrub."></canvas>
       <p class="hint">Click the whole track to jump there, or drag to scrub through it.</p>
 

@@ -63,6 +63,12 @@ select {
 button:hover { border-color: var(--accent); }
 #play { min-width: 92px; }
 
+.zoombar { display: flex; align-items: center; gap: 8px; margin: 4px 0 16px; }
+.zoombar .hint { flex: 1; margin: 0; }
+.zoombar button { min-width: 40px; padding: 4px 0; }
+.zoombar output { min-width: 4.5em; text-align: center; font-variant-numeric: tabular-nums; }
+button:disabled { opacity: 0.4; cursor: default; }
+
 .transport, .switches { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
 #time { font-variant-numeric: tabular-nums; }
 #reset { margin-left: auto; }

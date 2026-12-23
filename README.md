@@ -39,7 +39,7 @@ python3 web/serve.py
 ```
 
 Then open http://localhost:8000 and load an audio file. You can change the settings while it plays
-and drag either waveform to scrub. The file is not uploaded anywhere. The page is in `web/`, and its
+and drag either waveform to scrub. Ctrl and scroll over the close-up zooms it. The file is not uploaded anywhere. The page is in `web/`, and its
 module is `bibby_web.wasm`: the engine plus `web/host.cpp`.
 
 After building, test the page and its audio output with:

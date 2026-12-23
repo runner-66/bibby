@@ -5,8 +5,13 @@
 // inverse: exact inverse of forward (includes the 1/N scale)
 //
 // A complex FFT of half the size on split real and imaginary arrays does the work. The first
-// two stages run together as one radix-4 pass without multiplies. Every later stage reads its
+// two stages run together as one radix-4 pass without multiplies, which also reads the input in
+// bit-reversed order, so there is no separate reordering pass. Every later stage reads its
 // twiddles from its own contiguous table, so the compiler can vectorise the inner loop.
+//
+// The loops that should vectorise live in static functions with restrict parameters. Clang, which
+// builds for wasm, Android and iOS, ignores restrict on local pointers and would otherwise check
+// for overlap at run time or not vectorise at all.
 
 /*
 /  Copyright 2026 runner-66.
@@ -47,17 +52,21 @@ class RealFFT {
                 if (i & (1 << b)) r |= 1 << (bits - 1 - b);
             rev_[i] = r;
         }
+        rev2_.assign(h_, 0);
+        for (int i = 0; i < h_; i++) rev2_[i] = 2 * rev_[i];
         // stage tables: for len = 8, 16, ..., h, entries e^{-2 pi i j / len}, j < len / 2,
         // stored one after another
         const int nTw = std::max(0, h_ - 4);  // 4 + 8 + ... + h/2 entries for len = 8 .. h
         twr_.assign(nTw);
         twi_.assign(nTw);
+        twiNeg_.assign(nTw);
         int t = 0;
         for (int len = 8; len <= h_; len <<= 1)
             for (int j = 0; j < len / 2; j++, t++) {
                 const double a = -2.0 * kPi * j / len;
                 twr_[t] = (float)std::cos(a);
                 twi_[t] = (float)std::sin(a);
+                twiNeg_[t] = -twi_[t];
             }
         rr_.resize(h_ + 1);
         ri_.resize(h_ + 1);
@@ -68,6 +77,8 @@ class RealFFT {
         }
         zr_.assign(h_, 0.f);
         zi_.assign(h_, 0.f);
+        ur_.assign(h_, 0.f);
+        ui_.assign(h_, 0.f);
     }
 
     int size() const { return n_; }
@@ -75,32 +86,25 @@ class RealFFT {
     void forward(const float *x, float *Xr, float *Xi)
     {
         float *zr = zr_.data(), *zi = zi_.data();
-        const int *rev = rev_.data();
-        for (int j = 0; j < h_; j++) {
-            const int r = rev[j];
-            zr[r] = x[2 * j];
-            zi[r] = x[2 * j + 1];
+        if (h_ >= 4) {
+            // Even samples are the real part, odd ones the imaginary part. The first pass reads them
+            // in bit-reversed order itself.
+            firstPass(x, x + 1, rev2_.data(), -1.f);
+            stages(-1.f);
+        } else {
+            const int *rev = rev_.data();
+            for (int j = 0; j < h_; j++) {
+                zr[rev[j]] = x[2 * j];
+                zi[rev[j]] = x[2 * j + 1];
+            }
+            tinyButterflies();
         }
-        butterflies(-1.f);
         // k = 0 and k = h/2 by hand, the rest in pairs (k, h - k)
         Xr[0] = zr[0] + zi[0];
         Xi[0] = 0.f;
         Xr[h_] = zr[0] - zi[0];
         Xi[h_] = 0.f;
-        const float *wrp = rr_.data(), *wip = ri_.data();
-        for (int k = 1; k < h_ / 2; k++) {
-            const int b = h_ - k;
-            const float zkr = zr[k], zki = zi[k], zcr = zr[b], zci = -zi[b];
-            const float er = 0.5f * (zkr + zcr), ei = 0.5f * (zki + zci);
-            const float or_ = 0.5f * (zki - zci), oi = -0.5f * (zkr - zcr);
-            const float wr = wrp[k], wi = wip[k];
-            const float tr = wr * or_ - wi * oi, ti = wr * oi + wi * or_;
-            Xr[k] = er + tr;
-            Xi[k] = ei + ti;
-            // X[h-k] = conj(E) - conj(w) conj(O)
-            Xr[b] = er - (wr * or_ - wi * oi);
-            Xi[b] = -ei + (wr * oi + wi * or_);
-        }
+        if (h_ >= 4) splitForward(zr, zi, rr_.data(), ri_.data(), Xr, Xi, Xr + h_ / 2, Xi + h_ / 2, h_);
         if (h_ >= 2) {
             const int k = h_ / 2;
             // w = e^{-i pi / 2} = -i
@@ -112,48 +116,91 @@ class RealFFT {
     void inverse(const float *Xr, const float *Xi, float *x)
     {
         float *zr = zr_.data(), *zi = zi_.data();
-        const int *rev = rev_.data();
-        const float *wrp = rr_.data(), *wip = ri_.data();
-        for (int k = 0; k < h_; k++) {
+        if (h_ >= 4) {
+            // Into natural order first, so the loop vectorises. The first pass reads it bit-reversed.
+            float *ur = ur_.data(), *ui = ui_.data();
+            mergeInverse(Xr, Xi, rr_.data(), ri_.data(), ur, ui, h_);
+            firstPass(ur, ui, rev_.data(), 1.f);
+            stages(1.f);
+        } else {
+            const int *rev = rev_.data();
+            const float *wrp = rr_.data(), *wip = ri_.data();
+            for (int k = 0; k < h_; k++) {
+                const float ar = Xr[k], ai = Xi[k];
+                const float br = Xr[h_ - k], bi = -Xi[h_ - k];
+                const float er = 0.5f * (ar + br), ei = 0.5f * (ai + bi);
+                const float dr = 0.5f * (ar - br), di = 0.5f * (ai - bi);
+                const float wr = wrp[k], wi = -wip[k];
+                const float or_ = dr * wr - di * wi, oi = dr * wi + di * wr;
+                zr[rev[k]] = er - oi;
+                zi[rev[k]] = ei + or_;
+            }
+            tinyButterflies();
+        }
+        interleave(zr, zi, 1.0f / h_, x, h_);
+    }
+
+  private:
+    // Forward: X[k] and X[h - k] for k = 1 .. h/2 - 1 from the half-size complex result. lo and hi
+    // point at the same arrays but are only written below and above h/2, so they never overlap.
+    static void splitForward(const float *__restrict zr, const float *__restrict zi, const float *__restrict wrp,
+                             const float *__restrict wip, float *__restrict loR, float *__restrict loI,
+                             float *__restrict hiR, float *__restrict hiI, int h)
+    {
+        // hiR[m] is X[h/2 + m], so X[h - k] is hiR[h/2 - k]
+        const int q = h / 2;
+        for (int k = 1; k < q; k++) {
+            const int b = h - k;
+            const float zkr = zr[k], zki = zi[k], zcr = zr[b], zci = -zi[b];
+            const float er = 0.5f * (zkr + zcr), ei = 0.5f * (zki + zci);
+            const float or_ = 0.5f * (zki - zci), oi = -0.5f * (zkr - zcr);
+            const float wr = wrp[k], wi = wip[k];
+            const float tr = wr * or_ - wi * oi, ti = wr * oi + wi * or_;
+            loR[k] = er + tr;
+            loI[k] = ei + ti;
+            // X[h-k] = conj(E) - conj(w) conj(O)
+            hiR[q - k] = er - (wr * or_ - wi * oi);
+            hiI[q - k] = -ei + (wr * oi + wi * or_);
+        }
+    }
+
+    // Inverse: the half-size complex input in natural order
+    static void mergeInverse(const float *__restrict Xr, const float *__restrict Xi, const float *__restrict wrp,
+                             const float *__restrict wip, float *__restrict ur, float *__restrict ui, int h)
+    {
+        for (int k = 0; k < h; k++) {
             const float ar = Xr[k], ai = Xi[k];
-            const float br = Xr[h_ - k], bi = -Xi[h_ - k];
+            const float br = Xr[h - k], bi = -Xi[h - k];
             const float er = 0.5f * (ar + br), ei = 0.5f * (ai + bi);
             const float dr = 0.5f * (ar - br), di = 0.5f * (ai - bi);
             const float wr = wrp[k], wi = -wip[k];
             const float or_ = dr * wr - di * wi, oi = dr * wi + di * wr;
-            const int r = rev[k];
-            zr[r] = er - oi;
-            zi[r] = ei + or_;
+            ur[k] = er - oi;
+            ui[k] = ei + or_;
         }
-        butterflies(1.f);
-        const float s = 1.0f / h_;
-        for (int j = 0; j < h_; j++) {
+    }
+
+    static void interleave(const float *__restrict zr, const float *__restrict zi, float s, float *__restrict x, int h)
+    {
+        for (int j = 0; j < h; j++) {
             x[2 * j] = zr[j] * s;
             x[2 * j + 1] = zi[j] * s;
         }
     }
 
-  private:
-    // sg = -1 forward, +1 inverse (sign of the exponent)
-    void butterflies(float sg)
+    // Stages len 2 and 4 together: a radix-4 butterfly on each group of 4, reading its input from
+    // sr and si at the bit-reversed positions idx (no multiplies). Writes zr_ and zi_. sg as in stages.
+    void firstPass(const float *__restrict sr, const float *__restrict si, const int *__restrict idx, float sg)
     {
         float *__restrict re = zr_.data(), *__restrict im = zi_.data();
-        if (h_ < 4) {
-            if (h_ == 2) {
-                const float r0 = re[0], i0 = im[0];
-                re[0] = r0 + re[1];
-                im[0] = i0 + im[1];
-                re[1] = r0 - re[1];
-                im[1] = i0 - im[1];
-            }
-            return;
-        }
-        // stages len 2 and 4 together: a radix-4 butterfly on each group of 4 (bit-reversed input)
         for (int i = 0; i < h_; i += 4) {
-            const float a0r = re[i] + re[i + 1], a0i = im[i] + im[i + 1];
-            const float a1r = re[i] - re[i + 1], a1i = im[i] - im[i + 1];
-            const float b0r = re[i + 2] + re[i + 3], b0i = im[i + 2] + im[i + 3];
-            const float b1r = re[i + 2] - re[i + 3], b1i = im[i + 2] - im[i + 3];
+            const int p0 = idx[i], p1 = idx[i + 1], p2 = idx[i + 2], p3 = idx[i + 3];
+            const float x0r = sr[p0], x0i = si[p0], x1r = sr[p1], x1i = si[p1];
+            const float x2r = sr[p2], x2i = si[p2], x3r = sr[p3], x3i = si[p3];
+            const float a0r = x0r + x1r, a0i = x0i + x1i;
+            const float a1r = x0r - x1r, a1i = x0i - x1i;
+            const float b0r = x2r + x3r, b0i = x2i + x3i;
+            const float b1r = x2r - x3r, b1i = x2i - x3i;
             // twiddle for j = 1 of len 4 is e^{sg i pi / 2} = sg * i
             const float t1r = -sg * b1i, t1i = sg * b1r;
             re[i] = a0r + b0r;
@@ -165,29 +212,52 @@ class RealFFT {
             re[i + 3] = a1r - t1r;
             im[i + 3] = a1i - t1i;
         }
-        const float *twr = twr_.data(), *twi = twi_.data();
+    }
+
+    // The whole complex FFT when h < 4: nothing for h = 1, one butterfly for h = 2
+    void tinyButterflies()
+    {
+        float *re = zr_.data(), *im = zi_.data();
+        if (h_ == 2) {
+            const float r0 = re[0], i0 = im[0];
+            re[0] = r0 + re[1];
+            im[0] = i0 + im[1];
+            re[1] = r0 - re[1];
+            im[1] = i0 - im[1];
+        }
+    }
+
+    // Every stage from len 8 on. sg = -1 forward, +1 inverse (sign of the exponent).
+    void stages(float sg)
+    {
+        float *re = zr_.data(), *im = zi_.data();
+        // The inverse reads conjugated twiddles from its own table, so the butterfly has no sign select
+        const float *twr = twr_.data(), *twi = sg < 0 ? twi_.data() : twiNeg_.data();
         for (int len = 8; len <= h_; len <<= 1) {
             const int half = len >> 1;
-            for (int i = 0; i < h_; i += len) {
-                float *__restrict ar = re + i, *__restrict ai = im + i;
-                float *__restrict br = re + i + half, *__restrict bi = im + i + half;
-                for (int j = 0; j < half; j++) {
-                    const float wr = twr[j], wi = sg < 0 ? twi[j] : -twi[j];
-                    const float tr = br[j] * wr - bi[j] * wi, ti = br[j] * wi + bi[j] * wr;
-                    br[j] = ar[j] - tr;
-                    bi[j] = ai[j] - ti;
-                    ar[j] += tr;
-                    ai[j] += ti;
-                }
-            }
+            for (int i = 0; i < h_; i += len) stage(re + i, im + i, re + i + half, im + i + half, twr, twi, half);
             twr += half;
             twi += half;
         }
     }
 
+    // One radix-2 butterfly group
+    static void stage(float *__restrict ar, float *__restrict ai, float *__restrict br, float *__restrict bi,
+                      const float *__restrict wrp, const float *__restrict wip, int half)
+    {
+        for (int j = 0; j < half; j++) {
+            const float wr = wrp[j], wi = wip[j];
+            const float tr = br[j] * wr - bi[j] * wi, ti = br[j] * wi + bi[j] * wr;
+            br[j] = ar[j] - tr;
+            bi[j] = ai[j] - ti;
+            ar[j] += tr;
+            ai[j] += ti;
+        }
+    }
+
     int n_ = 0, h_ = 0;
-    Vec<int> rev_;
-    Vec<float> twr_, twi_, rr_, ri_, zr_, zi_;
+    Vec<int> rev_, rev2_;
+    Vec<float> twr_, twi_, twiNeg_, rr_, ri_, zr_, zi_, ur_, ui_;
 };
 
 }  // namespace bibby

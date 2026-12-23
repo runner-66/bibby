@@ -16,7 +16,14 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-option(BIBBY_TOOLS "Build the CLI, tests and benchmark" ON)
+# Off by default on phones, where only the library is wanted. On Android -DBIBBY_TOOLS=ON builds them as
+# command line programs that run over adb shell (see docs/testing.md).
+if(ANDROID OR IOS OR EMSCRIPTEN)
+  set(BIBBY_TOOLS_DEFAULT OFF)
+else()
+  set(BIBBY_TOOLS_DEFAULT ON)
+endif()
+option(BIBBY_TOOLS "Build the CLI, tests and benchmark" ${BIBBY_TOOLS_DEFAULT})
 # A shared library is what a JNI wrapper loads. Default on for Android.
 option(BIBBY_BUILD_SHARED "Also build the shared library (libbibby.so, bibby.dll)" ${ANDROID})
 option(BIBBY_WARNINGS "Compile every target with warnings on" ON)
@@ -79,9 +86,13 @@ if(BIBBY_BUILD_SHARED)
   set_target_properties(bibby_shared PROPERTIES OUTPUT_NAME bibby
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
     VERSION ${PROJECT_VERSION} SOVERSION 0)
+  # A statically linked C++ runtime (the NDK's default) would otherwise export its own symbols. Another
+  # library in the same app that carries its own copy of them could then end up calling these.
+  target_link_options(bibby_shared PRIVATE
+    $<$<OR:$<PLATFORM_ID:Android>,$<PLATFORM_ID:Linux>>:-Wl,--exclude-libs,ALL>)
 endif()
 
-if(BIBBY_TOOLS AND NOT ANDROID AND NOT IOS AND NOT EMSCRIPTEN)
+if(BIBBY_TOOLS AND NOT IOS AND NOT EMSCRIPTEN)
   add_executable(bibby_run cli/bibby_run.cpp)
   target_link_libraries(bibby_run PRIVATE bibby)
   add_executable(bibby_tests tests/tests.cpp)

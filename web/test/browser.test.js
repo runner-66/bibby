@@ -23,6 +23,9 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
+const near = (actual, expected, tolerance) =>
+  assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} is not within ${tolerance} of ${expected}`);
+
 const RATE = 44100;
 let server;
 let browser;
@@ -126,7 +129,8 @@ test("changes the audio buffer without losing the place", async () => {
   const before = await seconds();
   await page.selectOption("#buffer", "0.2");
   await until(() => parseInt(document.getElementById("bufferTime").textContent, 10) > 100);
-  assert.ok(Math.abs((await seconds()) - before) < 0.2);
+  const after = await seconds();
+  assert.ok(Math.abs(after - before) < 0.2, `was ${before} s, now ${after} s`);
   assert.equal(await text("play"), "Play");
 
   await page.click("#play");
@@ -135,6 +139,78 @@ test("changes the audio buffer without losing the place", async () => {
   await until(() => document.getElementById("play").textContent === "Pause");
   await until((from) => document.getElementById("time").textContent !== from, await text("time"));
   await page.click("#play");
+});
+
+// How many animation frames in a second showed a playhead that had moved
+const movingFrames = () =>
+  page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const canvas = document.getElementById("zoom");
+        const seen = [];
+        const start = performance.now();
+        const frame = () => {
+          seen.push(canvas.dataset.position);
+          if (performance.now() - start < 1000) requestAnimationFrame(frame);
+          else resolve({ frames: seen.length, moved: seen.filter((v, i) => i > 0 && v !== seen[i - 1]).length });
+        };
+        frame();
+      }),
+  );
+
+test("the playhead moves smoothly with the largest buffer", async () => {
+  await page.selectOption("#buffer", "0.2");
+  await until(() => parseInt(document.getElementById("bufferTime").textContent, 10) > 100);
+  await page.click("#play");
+  await until(() => document.getElementById("play").textContent === "Pause");
+  await page.waitForTimeout(500);
+  const { frames, moved } = await movingFrames();
+  assert.ok(moved >= 0.8 * frames, `${moved} of ${frames} frames moved`);
+  await page.click("#play");
+  await page.selectOption("#buffer", "interactive");
+  await until(() => parseInt(document.getElementById("bufferTime").textContent, 10) < 50);
+});
+
+test("zooms the close-up with ctrl and scroll, and with the buttons", async () => {
+  const span = async () => await text("zoomSpan");
+  assert.equal(await span(), "4.0 s");
+  const zoom = await page.locator("#zoom").boundingBox();
+  await page.mouse.move(zoom.x + zoom.width / 2, zoom.y + zoom.height / 2);
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -200); // up zooms in
+  await page.keyboard.up("Control");
+  await until(() => document.getElementById("zoomSpan").textContent !== "4.0 s");
+  const closer = parseFloat(await span());
+  assert.ok(closer < 4 && closer > 1, await span());
+
+  await page.mouse.wheel(0, 200); // no ctrl: the page does not zoom
+  assert.equal(parseFloat(await span()), closer);
+
+  await page.click("#zoomOut");
+  assert.ok(parseFloat(await span()) > closer);
+  while (!(await page.isDisabled("#zoomIn"))) await page.click("#zoomIn");
+  assert.equal(await span(), "50 ms");
+  while (!(await page.isDisabled("#zoomOut"))) await page.click("#zoomOut");
+  assert.equal(await span(), "60 s");
+  for (let i = 0; i < 20 && !(await page.isDisabled("#zoomIn")) && parseFloat(await span()) > 4; i++) {
+    await page.click("#zoomIn");
+  }
+});
+
+test("a drag moves the position by the visible span", async () => {
+  const visible = parseFloat(await text("zoomSpan")); // wherever the zoom test left it, a few seconds
+  assert.ok(visible > 1 && visible < 10, `${visible} s`);
+  const overview = await page.locator("#overview").boundingBox();
+  await page.mouse.click(overview.x + overview.width * 0.5, overview.y + overview.height / 2);
+  await until(() => document.getElementById("time").textContent.startsWith("0:06.0"));
+  const zoom = await page.locator("#zoom").boundingBox();
+  const y = zoom.y + zoom.height / 2;
+  await page.mouse.move(zoom.x + zoom.width / 2, y);
+  await page.mouse.down();
+  await page.mouse.move(zoom.x + zoom.width * 0.75, y, { steps: 20 });
+  await page.waitForTimeout(600);
+  await page.mouse.up();
+  near((await seconds()), 6 - visible / 4, 0.2);
 });
 
 test("reports a file it cannot decode", async () => {

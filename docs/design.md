@@ -271,17 +271,26 @@ What made the difference, with the output unchanged to within 16-bit rounding:
 
 - **FFT.** Every stage after the first two reads its twiddles from its own contiguous table, so
   the compiler vectorises the butterflies. The first two stages run as one pass without
-  multiplies. 2.1 to 2.4 times faster, with bit-identical results.
+  multiplies. 2.1 to 2.4 times faster, with bit-identical results. That held for GCC only. Clang,
+  which builds for wasm, Android and iOS, ignores `restrict` on local pointers, so it checked for
+  overlap on every butterfly group and left the reordering and the real-FFT passes scalar. The
+  loops now take `restrict` parameters, and the first pass reads its input in bit-reversed order
+  itself. With Clang the FFT runs in half the time, with the output unchanged to the bit.
 - **Per-bin math.** The phase step called `atan2`, `sin`, `cos` and `floor` from the C library
   for every bin of every frame. They are now short polynomials, accurate to 1e-7 or better, in
   loops the compiler vectorises. The build passes `-fno-math-errno -fno-trapping-math` for this.
-  The engine reads neither errno nor floating-point flags.
+  The engine reads neither errno nor floating-point flags. In wasm `floor` is one instruction,
+  cheaper than the truncation the polynomials use elsewhere, so the wasm build uses it.
 - **Per-sample filters.** The sinc resampler, the low band's decimation and its interpolation
   compute their taps once for a pair of channels. The interpolation divided by the decimation
   factor for every sample, and now shifts.
 - **Small things.** Bins find their nearest peak in one sweep instead of a binary search each.
   Transient sums stay in registers while neighbouring bins share a region. The grain band's sine
   taper comes from a table.
+
+The FFT change and `floor` together cut the wasm engine's time by 18%. The FFT change alone cut
+the native GCC build's by 20%.
+In V8 the wasm build runs at 1.2 to 1.4 times the time of the same code built natively with Clang.
 
 The worst 256-frame block stayed under 1 ms of the 5.8 ms available before these changes, and
 the work per block has only gone down. `bibby_bench spikes` measures the worst block while the

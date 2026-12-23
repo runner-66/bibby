@@ -29,6 +29,7 @@ const wasm = readFileSync(process.env.BIBBY_WASM ?? new URL("../../build-wasm/bi
 let Processor;
 Object.assign(globalThis, {
   sampleRate: RATE,
+  currentTime: 0,
   AudioWorkletProcessor: class {
     port = { postMessage: () => {} };
   },
@@ -102,12 +103,11 @@ test("pause goes silent", () => {
   assert.ok(render(processor, 0.5).every((v) => v === 0));
 });
 
-test("scrubbing lands on the target and goes quiet when held", () => {
+test("scrubbing lands on the target", () => {
   const { processor, send } = start();
   send({ type: "scrub", position: 3 * RATE });
   render(processor, 2);
   near(processor.position / RATE, 3, 0.01);
-  near(measure(render(processor, 0.5)).rms, 0, 0.001);
 });
 
 test("loops at the end, or stops there", () => {
@@ -119,4 +119,61 @@ test("loops at the end, or stops there", () => {
     assert.equal(processor.playing, loop);
     if (loop) near(processor.position / RATE, 0.5, 0.05);
   }
+});
+
+// What the page sends while a pointer is down: a target, and how far (in samples) the pointer has to move
+// before it counts. One pixel of the close-up is about 250 samples.
+const PIXEL = 250;
+const resyncs = (processor) => processor.wasm.web_stat(processor.source, 0);
+const rms = (samples) => Math.sqrt(samples.reduce((sum, v) => sum + v * v, 0) / samples.length);
+
+test("holding the scrubber still keeps the sound", () => {
+  const { processor, send } = start();
+  send({ type: "scrub", position: 3 * RATE, slack: 0 });
+  render(processor, 2);
+  const held = render(processor, 0.5);
+  near(rms(held), 0.354, 0.05);
+  near(processor.position / RATE, 3, 0.01);
+});
+
+test("a slow reverse drag with pointer jitter does not resync over and over", () => {
+  const { processor, send } = start();
+  let seed = 7;
+  const noise = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+  const origin = 12 * RATE;
+  send({ type: "seek", position: origin });
+  const drag = (seconds, pixelsPerSecond) => {
+    // Pointer events about every 8 ms. The pointer reports whole pixels, and wobbles by up to a pixel
+    for (let event = 0; event < (seconds * RATE) / 384; event++) {
+      const x = Math.round(-pixelsPerSecond * ((event * 384) / RATE) + noise());
+      send({ type: "scrub", position: origin + x * PIXEL, slack: PIXEL });
+      render(processor, 384 / RATE);
+    }
+  };
+  drag(4, 30); // about 0.15x, backwards
+  const count = resyncs(processor);
+  console.log(`  ${count} resyncs in 4 s of slow reverse scrubbing`);
+  assert.ok(count <= 3, `${count} resyncs`);
+  assert.ok(processor.position < origin - 0.3 * RATE, "it went backwards");
+});
+
+test("letting go while playing carries on at once", () => {
+  const { processor, send } = start();
+  send({ type: "play" });
+  render(processor, 0.2);
+  send({ type: "scrub", position: 5 * RATE, slack: 0 });
+  render(processor, 2);
+  send({ type: "scrub", position: null });
+  const first = render(processor, 128 / RATE);
+  assert.ok(rms(first) > 0.28, `first block rms ${rms(first)}`);
+  assert.equal(processor.playing, true);
+});
+
+test("letting go while paused goes quiet", () => {
+  const { processor, send } = start();
+  send({ type: "scrub", position: 5 * RATE, slack: 0 });
+  render(processor, 1);
+  send({ type: "scrub", position: null });
+  render(processor, 0.05);
+  assert.ok(render(processor, 0.1).every((v) => v === 0));
 });
