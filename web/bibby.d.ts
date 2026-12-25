@@ -77,8 +77,8 @@ export interface BibbyNodeOptions {
 export interface BibbyEventMap {
   /** Every reportInterval seconds while a track is loaded */
   state: BibbyState;
-  /** Playback ran off the end with loop off */
-  ended: { type: "ended" };
+  /** Playback ran off the end with loop off, after `handled` messages, as in a state report */
+  ended: { type: "ended"; handled: number };
   /** Warm-up is over: finished false if a load cut it short */
   warm: { type: "warm"; finished: boolean };
   /** An error that answers no request */

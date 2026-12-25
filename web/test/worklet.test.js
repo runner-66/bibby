@@ -279,7 +279,10 @@ test("tells the host when playback runs off the end", () => {
   send({ type: "seek", position: 19.5 * RATE });
   send({ type: "play" });
   render(processor, 1);
-  assert.equal(sent(processor, "ended").length, 1);
+  const ended = sent(processor, "ended");
+  assert.equal(ended.length, 1);
+  // Counted like a report's, so a host can tell an end that a seek made from one it has seeked away from
+  assert.equal(ended[0].handled, processor.handled);
 });
 
 test("drop frees the track and answers", () => {

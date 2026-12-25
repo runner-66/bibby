@@ -365,7 +365,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
       if (past && s.loop) this.seek(speed > 0 ? 0 : this.length - 1);
       else if (past) {
         this.playing = false;
-        this.port.postMessage({ type: "ended" });
+        this.port.postMessage({ type: "ended", handled: this.handled });
       }
     }
   }
