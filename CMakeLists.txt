@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 cmake_minimum_required(VERSION 3.16)
-project(bibby VERSION 0.2.0 LANGUAGES CXX)
+project(bibby VERSION 0.2.1 LANGUAGES CXX)
 
 # One source tree for every target:
 #   desktop:  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
