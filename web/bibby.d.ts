@@ -73,6 +73,18 @@ export interface BibbyNodeOptions {
   outputChannelCount?: number;
 }
 
+/** The `detail` of each event a BibbyNode dispatches */
+export interface BibbyEventMap {
+  /** Every reportInterval seconds while a track is loaded */
+  state: BibbyState;
+  /** Playback ran off the end with loop off */
+  ended: { type: "ended" };
+  /** Warm-up is over: finished false if a load cut it short */
+  warm: { type: "warm"; finished: boolean };
+  /** An error that answers no request */
+  error: { type: "error"; message: string };
+}
+
 export interface BibbyNode extends AudioWorkletNode {
   /** The last state report, null before the first */
   readonly state: BibbyState | null;
@@ -91,15 +103,25 @@ export interface BibbyNode extends AudioWorkletNode {
   /** Follow a pointer at `position` frames; null lets go. The pointer must move more than `slack` frames to count. */
   scrub(position: number | null, slack?: number): void;
   set(settings: Partial<BibbySettings>): void;
-  addEventListener(
-    type: "state" | "ended" | "warm" | "error",
-    listener: (event: CustomEvent) => void,
+  addEventListener<K extends keyof BibbyEventMap>(
+    type: K,
+    listener: (event: CustomEvent<BibbyEventMap[K]>) => void,
     options?: boolean | AddEventListenerOptions,
   ): void;
   addEventListener(
     type: string,
     listener: EventListenerOrEventListenerObject,
     options?: boolean | AddEventListenerOptions,
+  ): void;
+  removeEventListener<K extends keyof BibbyEventMap>(
+    type: K,
+    listener: (event: CustomEvent<BibbyEventMap[K]>) => void,
+    options?: boolean | EventListenerOptions,
+  ): void;
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | EventListenerOptions,
   ): void;
 }
 
