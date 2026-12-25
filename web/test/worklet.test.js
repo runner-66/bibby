@@ -312,3 +312,13 @@ test("a stereo track at the context rate takes over the warm-up source", () => {
   send({ type: "play" });
   near(measure(render(processor, 1)).hz, 440, 1);
 });
+
+test("reports count the messages handled, so a host can tell a report follows its seek", () => {
+  const { processor, send } = start({ reportInterval: 0.01 });
+  const before = processor.handled;
+  send({ type: "seek", position: 2 * RATE });
+  render(processor, 0.02);
+  const report = sent(processor, "state").at(-1);
+  assert.equal(report.handled, before + 1);
+  near(report.position / RATE, 2, 0.01);
+});

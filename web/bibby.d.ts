@@ -40,6 +40,8 @@ export interface BibbyState {
   latency: number;
   resyncs: number;
   stalls: number;
+  /** Messages the processor had handled when it made this report; compare with BibbyNode.sent */
+  handled: number;
 }
 
 export interface BibbyTrack {
@@ -76,6 +78,8 @@ export interface BibbyNode extends AudioWorkletNode {
   readonly state: BibbyState | null;
   /** Resolves when warm-up ends: true if it ran through, false if skipped or cut short by a load */
   readonly warmed: Promise<boolean>;
+  /** Messages sent to the processor so far. A report with `handled` at least this, read after a command, follows it. */
+  readonly sent: number;
   /** Up to 8 channels of equal length. Replaces the loaded track. */
   load(channels: Float32Array[], options?: BibbyLoadOptions): Promise<BibbyTrack>;
   /** Frees the track and its engine */

@@ -77,7 +77,9 @@ class BibbyProcessor extends AudioWorkletProcessor {
       latency: 0,
       resyncs: 0,
       stalls: 0,
+      handled: 0,
     };
+    this.handled = 0; // messages taken from the port, so the host can tell which of its commands a report follows
 
     this.source = 0;
     this.sourceChannels = 0; // what this.source was made for, so a like track can reuse it
@@ -156,6 +158,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
   }
 
   onMessage(message) {
+    this.handled++;
     switch (message.type) {
       case "load":
         this.load(message);
@@ -380,6 +383,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     state.latency = this.wasm.bibby_latency(this.source);
     state.resyncs = this.wasm.web_stat(this.source, 0);
     state.stalls = this.wasm.web_stat(this.source, 1);
+    state.handled = this.handled;
     this.port.postMessage(state);
     this.peak = 0;
   }

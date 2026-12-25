@@ -69,6 +69,7 @@ function defineNodeClass() {
   return class BibbyNode extends AudioWorkletNode {
     #pending = new Map();
     #nextId = 1;
+    #sent = 0;
     #resolveWarm;
 
     constructor(context, module, { warmUp, outputChannelCount }) {
@@ -99,31 +100,42 @@ function defineNodeClass() {
     }
 
     play() {
-      this.port.postMessage({ type: "play" });
+      this.#post({ type: "play" });
     }
 
     pause() {
-      this.port.postMessage({ type: "pause" });
+      this.#post({ type: "pause" });
     }
 
     seek(position) {
-      this.port.postMessage({ type: "seek", position });
+      this.#post({ type: "seek", position });
     }
 
     // Follow a pointer at `position` frames, or let go with null
     scrub(position, slack = 0) {
-      this.port.postMessage({ type: "scrub", position, slack });
+      this.#post({ type: "scrub", position, slack });
     }
 
     set(settings) {
-      this.port.postMessage({ type: "settings", settings });
+      this.#post({ type: "settings", settings });
+    }
+
+    // Messages sent so far. A state report whose `handled` has reached this count, read just after a command, follows
+    // that command: a seek has landed, a play has started.
+    get sent() {
+      return this.#sent;
+    }
+
+    #post(message, transfer) {
+      this.#sent++;
+      this.port.postMessage(message, transfer);
     }
 
     #request(message, transfer = []) {
       const id = this.#nextId++;
       return new Promise((resolve, reject) => {
         this.#pending.set(id, { resolve, reject });
-        this.port.postMessage({ ...message, id }, transfer);
+        this.#post({ ...message, id }, transfer);
       });
     }
 
