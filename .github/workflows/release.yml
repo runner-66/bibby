@@ -233,7 +233,7 @@ jobs:
     needs: create
     permissions:
       contents: write
-      id-token: write # npm provenance
+      id-token: write # npm trusted publishing
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.3
@@ -263,17 +263,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$GITHUB_REF_NAME" "$ASSET" "$TARBALL" --repo "$GITHUB_REPOSITORY" --clobber
-      # Off until the repository variable NPM_PUBLISH is "true" and the secret NPM_TOKEN is set. A tag with a suffix
-      # publishes under the "next" dist-tag.
+      # Publishing uses npm trusted publishing: npm takes the job's GitHub identity (id-token: write) in place of a
+      # token, and adds provenance on its own. The package's npm settings name this repository and release.yml as its
+      # trusted publisher. Off until the repository variable NPM_PUBLISH is "true". A tag with a suffix publishes
+      # under the "next" dist-tag.
+      - name: Set up Node for npm publishing
+        if: vars.NPM_PUBLISH == 'true'
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24 # trusted publishing needs npm 11.5.1 or later
       - name: Publish to npm
         if: vars.NPM_PUBLISH == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > "$RUNNER_TEMP/.npmrc"
           tag=latest
           case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
-          npm publish ./build-npm --access public --provenance --tag "$tag" --userconfig "$RUNNER_TEMP/.npmrc"
+          npm publish ./build-npm --access public --tag "$tag"
 
   publish:
     needs: [unix, windows, android, android-app, ios, wasm]

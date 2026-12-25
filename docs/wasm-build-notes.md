@@ -25,12 +25,11 @@ Done:
   source. Most loads then skip the 15 to 25 ms create.
 - `BIBBY_WASM_MEMORY` cache option for the heap size.
 - The npm package is staged by `web/pack.mjs` (version from `CMakeLists.txt`), checked in CI, and
-  attached to each release as a tarball. Publishing to npm is off until the repository variable
-  `NPM_PUBLISH` is `true` and the secret `NPM_TOKEN` is set.
+  attached to each release as a tarball. `bibby@0.2.0` is on npm (published by hand). Later
+  releases publish from `release.yml` with npm trusted publishing (no token), once the repository
+  variable `NPM_PUBLISH` is `true`.
 
 Still open:
-- **Publishing:** the package name `bibby` is settled (`@runner-66/bibby` is the scoped fallback
-  if the unscoped name is taken on npm). It is not on npm yet.
 - **`bibby_create` is slow in wasm** (15 to 25 ms). `measure()` builds the whole source once to
   count bytes, then builds it again. Counting without the work that fills tables, or caching the
   tables per rate, would cut it about in half. A track with a new channel count or rate still pays
