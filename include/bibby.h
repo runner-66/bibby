@@ -1,29 +1,30 @@
 /*
-/  Bibby: a real-time time-stretch, pitch-shift and formant source.
-/
-/  The interface is a pull-based resample source: the engine asks the host for input through a fill callback
-/  and renders exactly the number of output frames it is asked for.
-/
-/  Real-time rules: bibby_create allocates everything. bibby_process, bibby_set_ratios,
-/  bibby_seek and bibby_get_position never allocate, lock or make system calls.
-/
-/  Threads: calls on one source must not overlap. Call the setters from the audio thread.
-*/
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
+ * Bibby: a real-time time-stretch, pitch-shift and formant source.
+ *
+ * The interface is a pull-based resample source: the engine asks the host for input through a fill callback
+ * and renders exactly the number of output frames it is asked for.
+ *
+ * Real-time rules: bibby_create allocates everything. bibby_process, bibby_set_ratios,
+ * bibby_seek and bibby_get_position never allocate, lock or make system calls.
+ *
+ * Threads: calls on one source must not overlap. Call the setters from the audio thread.
+ */
 
 #ifndef BIBBY_H
 #define BIBBY_H

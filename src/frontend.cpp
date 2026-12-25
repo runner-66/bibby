@@ -1,20 +1,21 @@
+/*
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 // Front end: the short-FFT stage ahead of the engine. Formant warp (true envelope) and the
 // high-passed copy for the grains.
-
-/*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
 
 #include "source.h"
 
@@ -33,6 +34,7 @@ void Source::feStart(int64_t pos)
     gRng = 0x9e3779b9u;
     gLag = 0;
     fePos = feOrigin = pos;
+    feStage = 0;
     feFrames = 0;
     lDecNext = -(lM / 2) - lP - 8;
     kPhase = 0;
@@ -79,28 +81,58 @@ int Source::lifterLength(const float *A, int Hh)
     return std::clamp(feM / (2 * std::max(d, 1)), lo, feK);
 }
 
+void Source::dct1(const float *x, float *T, int nz)
+{
+    // T[k] = x[0] / 2 + (-1)^k x[n] / 2 + sum over 0 < j < n of x[j] cos(pi j k / n), k = 0..n, for n = feM / 2.
+    // That is half the real FFT of the even extension of x, 2n points, computed with a real FFT of n points:
+    // the even outputs are that FFT of a folded x, the odd ones a running sum of its imaginary parts.
+    // x[j] is 0 from j = nz on.
+    const int n = feM / 2;
+    float *y = feDy.data(), *Yr = feCr.data(), *Yi = feCi.data();
+    float odd = 0.5f * (x[0] - x[n]);
+    y[0] = 0.5f * (x[0] + x[n]);
+    if (nz <= n / 2) {
+        // x[j] is 0 from j = nz on, so only the two ends of the fold are left. Same arithmetic as below.
+        for (int j = 1; j < nz; j++) {
+            y[j] = 0.5f * x[j] - feDSin[j] * x[j];
+            odd += feDCos[j] * x[j];
+        }
+        std::fill(y + std::max(nz, 1), y + n - nz + 1, 0.f);
+        for (int j = std::max(n - nz + 1, nz); j < n; j++) y[j] = 0.5f * x[n - j] + feDSin[j] * x[n - j];
+    } else {
+        for (int j = 1; j < n; j++) {
+            const float a = 0.5f * (x[j] + x[n - j]), d = x[j] - x[n - j];
+            y[j] = a - feDSin[j] * d;
+        }
+        for (int j = 1; j < n / 2; j++) odd += feDCos[j] * (x[j] - x[n - j]);
+    }
+    feFftS.forward(y, Yr, Yi);
+    T[0] = Yr[0];
+    T[n] = Yr[n / 2];
+    T[1] = odd;
+    for (int k = 1; k < n / 2; k++) {
+        T[2 * k] = Yr[k];
+        T[2 * k + 1] = T[2 * k - 1] - Yi[k];
+    }
+}
+
 void Source::trueEnvelope(const float *xr, const float *xi)
 {
     const int M = feM, Hh = M / 2;
-    float *A = feA.data(), *S = feS.data();
+    float *A = feA.data(), *S = feS.data(), *Cc = feDT.data();
     for (int k = 0; k <= Hh; k++) A[k] = std::log(std::max(std::sqrt(xr[k] * xr[k] + xi[k] * xi[k]), 1e-24f));
     const int K = lifterLength(A, Hh);
     if (K != feLiftK) setLifter(K);
+    // The log spectrum is real and even, so its cepstrum and the way back are both a DCT-I (dct1), at half
+    // the cost of the full-size real FFTs. Same envelope as through those, to float rounding.
+    const float back = 2.f / Hh;
     for (int it = 0; it < 48; it++) {
-        for (int k = 0; k <= Hh; k++) feT[k] = A[k];
-        for (int k = 1; k < Hh; k++) feT[M - k] = A[k];
-        feFft.forward(feT.data(), feCr.data(), feCi.data());
-        for (int j = 0; j <= Hh; j++) {
-            float w = j < K ? feLift[j] : 0.f;
-            feCr[j] *= w;
-            feCi[j] *= w;
-        }
-        feFft.inverse(feCr.data(), feCi.data(), feU.data());
+        dct1(A, Cc, Hh + 1);
+        for (int j = 0; j < K; j++) Cc[j] *= feLift[j] * back;
+        std::fill(Cc + K, Cc + Hh + 1, 0.f);
+        dct1(Cc, S, K);
         float excess = -1e30f;
-        for (int k = 0; k <= Hh; k++) {
-            S[k] = feU[k];
-            excess = std::max(excess, A[k] - S[k]);
-        }
+        for (int k = 0; k <= Hh; k++) excess = std::max(excess, A[k] - S[k]);
         feIter++;
         if (excess < 1.0f) break;
         for (int k = 0; k <= Hh; k++) A[k] = std::max(A[k], S[k]);
@@ -114,7 +146,7 @@ void Source::feWarp(float *xr, float *xi)
     const int Hh = feM / 2;
     trueEnvelope(xr, xi);
     const int keep = std::max(1, feM / feK);  // the lowest bins keep their own envelope
-    const double f = formantF;
+    const double f = feFormant;
     // Bin k takes the envelope from k * f, read between bins in the log domain (feS holds the
     // log envelope). Nearest-bin reading made the gain a staircase. Past Nyquist the envelope
     // holds its last value: zeroing there cut the top octave of a noise by 48 dB at -6 st.
@@ -135,60 +167,44 @@ void Source::feWarp(float *xr, float *xi)
     }
 }
 
-void Source::feIngest()
+// One front end hop: pull feH input samples and run each channel's formant stage and high-passed copy. It is
+// split into slices, so the scheduler can run it a channel at a time: feIngestStep does one slice and returns true
+// when the hop is done. The slices run in the order the one function used to, so the result is the same.
+bool Source::feIngestStep()
 {
-    for (int c = 0; c < C; c++) pullPtr[c] = feIn[c].data();
-    fill(user, fePos, dir > 0 ? feH : -feH, pullPtr.data());
-    pulls++;
-    // A NaN or Inf from the host would stay in the phase accumulators until the next seek.
-    for (int c = 0; c < C; c++) {
-        float *x = feIn[c].data();
-        for (int i = 0; i < feH; i++)
-            if (!std::isfinite(x[i])) x[i] = 0.f;
+    if (feStage == 0) {
+        for (int c = 0; c < C; c++) pullPtr[c] = feIn[c].data();
+        fill(user, fePos, dir > 0 ? feH : -feH, pullPtr.data());
+        pulls++;
+        // A NaN or Inf from the host would stay in the phase accumulators until the next seek.
+        for (int c = 0; c < C; c++) {
+            float *x = feIn[c].data();
+            for (int i = 0; i < feH; i++)
+                if (!std::isfinite(x[i])) x[i] = 0.f;
+        }
+        fePos += dir * (int64_t)feH;
+        if (lim.wanted()) lim.scan(feIn);
+        // Latched for the whole hop, so every channel gets the same formant factor
+        feWarpOn = formantF != 1.0;
+        feFormant = formantF;
+        if (crisp > 0 && !hpOn) {
+            // Switched on mid-stream: the first half frame lacks its overlap partner.
+            for (int c = 0; c < C; c++) std::fill(hpAcc[c].begin(), hpAcc[c].end(), 0.f);
+            hpFrom = feWr + (feFrames > 0 ? feH : 0);
+            mCount = 0;
+        }
+        hpOn = crisp > 0;
+        feStage = 1;
+        feCh = 0;
+        // Without the formant stage or the high-passed copy a channel is a windowed copy, so the hop is one slice
+        if (feWarpOn || hpOn) return false;
+        for (; feCh < C; feCh++) feChannel(feCh);
+        feStage = 2;
     }
-    fePos += dir * (int64_t)feH;
-    if (lim.wanted()) lim.scan(feIn);
-    const bool warp = formantF != 1.0;
-    if (crisp > 0 && !hpOn) {
-        // Switched on mid-stream: the first half frame lacks its overlap partner.
-        for (int c = 0; c < C; c++) std::fill(hpAcc[c].begin(), hpAcc[c].end(), 0.f);
-        hpFrom = feWr + (feFrames > 0 ? feH : 0);
-        mCount = 0;
-    }
-    hpOn = crisp > 0;
-    const int Hh = feM / 2;
-    for (int c = 0; c < C; c++) {
-        float *b = feBuf[c].data();
-        std::memmove(b, b + feH, sizeof(float) * feH);
-        std::memcpy(b + feH, feIn[c].data(), sizeof(float) * feH);
-        float *y = feT2.data(), *acc = feAcc[c].data();
-        if (warp || hpOn) {
-            for (int i = 0; i < feM; i++) feT[i] = b[i] * feWin[i];
-            feFft.forward(feT.data(), feXr.data(), feXi.data());
-        }
-        if (warp) {
-            feWarp(feXr.data(), feXi.data());
-            feFft.inverse(feXr.data(), feXi.data(), y);
-            for (int i = 0; i < feM; i++) y[i] *= feWin[i];
-        } else {
-            for (int i = 0; i < feM; i++) y[i] = b[i] * feWin[i] * feWin[i];
-        }
-        if (feFrames > 0)
-            for (int i = 0; i < feH; i++) feFifo[c][(feWr + i) & feMask] = acc[i] + y[i];
-        for (int i = 0; i < feH; i++) acc[i] = y[feH + i];
-        if (!hpOn) continue;
-        // High-passed copy of the (formant corrected) frame
-        for (int k = 0; k < hpCut; k++) {
-            float g = std::max(0, k - (hpCut - hpRamp)) / (float)std::max(1, hpRamp);
-            feXr[k] *= g;
-            feXi[k] *= g;
-        }
-        feXi[Hh] = 0.f;
-        feFft.inverse(feXr.data(), feXi.data(), y);
-        acc = hpAcc[c].data();
-        if (feFrames > 0)
-            for (int i = 0; i < feH; i++) hpFifo[c][(feWr + i) & feMask] = acc[i] + y[i] * feWin[i];
-        for (int i = 0; i < feH; i++) acc[i] = y[feH + i] * feWin[feH + i];
+    if (feStage == 1) {
+        feChannel(feCh);
+        if (++feCh >= C) feStage = 2;
+        return false;
     }
     if (hpOn && feFrames > 0)
         for (int i = 0; i < feH; i++) {
@@ -202,21 +218,114 @@ void Source::feIngest()
     if (lim.wanted()) lim.scanCommit(feWr, feFrames > 0);
     if (feFrames > 0) feWr += feH;
     feFrames++;
+    feStage = 0;
+    return true;
+}
+
+void Source::feChannel(int c)
+{
+    const bool warp = feWarpOn;
+    const int Hh = feM / 2;
+    float *b = feBuf[c].data();
+    std::memmove(b, b + feH, sizeof(float) * feH);
+    std::memcpy(b + feH, feIn[c].data(), sizeof(float) * feH);
+    float *y = feT2.data(), *acc = feAcc[c].data();
+    if (warp || hpOn) {
+        for (int i = 0; i < feM; i++) feT[i] = b[i] * feWin[i];
+        BIBBY_PROF(P_FEFFT);
+        feFft.forward(feT.data(), feXr.data(), feXi.data());
+    }
+    if (warp) {
+        {
+            BIBBY_PROF(P_FEENV);
+            feWarp(feXr.data(), feXi.data());
+        }
+        {
+            BIBBY_PROF(P_FEFFT);
+            feFft.inverse(feXr.data(), feXi.data(), y);
+        }
+        for (int i = 0; i < feM; i++) y[i] *= feWin[i];
+    } else {
+        for (int i = 0; i < feM; i++) y[i] = b[i] * feWin[i] * feWin[i];
+    }
+    if (feFrames > 0)
+        for (int i = 0; i < feH; i++) feFifo[c][(feWr + i) & feMask] = acc[i] + y[i];
+    for (int i = 0; i < feH; i++) acc[i] = y[feH + i];
+    if (!hpOn) return;
+    // High-passed copy of the (formant corrected) frame
+    for (int k = 0; k < hpCut; k++) {
+        float g = std::max(0, k - (hpCut - hpRamp)) / (float)std::max(1, hpRamp);
+        feXr[k] *= g;
+        feXi[k] *= g;
+    }
+    feXi[Hh] = 0.f;
+    {
+        BIBBY_PROF(P_FEFFT);
+        feFft.inverse(feXr.data(), feXi.data(), y);
+    }
+    acc = hpAcc[c].data();
+    if (feFrames > 0)
+        for (int i = 0; i < feH; i++) hpFifo[c][(feWr + i) & feMask] = acc[i] + y[i] * feWin[i];
+    for (int i = 0; i < feH; i++) acc[i] = y[feH + i] * feWin[feH + i];
+}
+
+void Source::feIngest()
+{
+    while (!feIngestStep()) {}
+}
+
+// Raw input for pullCount samples at pullPos: the front end ahead of them, the low band decimated, then the
+// transformed block into pullBuf. One slice per call, true when done. The scheduler runs it a slice at a time,
+// pullEngine runs it through.
+bool Source::pullStep()
+{
+    BIBBY_PROF(P_FRONT);
+    if (pullStage == 0) {
+        if (!feValid) feStart(pullPos);
+        // The low band needs its whole frame around the centre this pull completes.
+        pullMEnd = floorDiv(feRd + pullCount - H2, lD) + lM / 2 + 1 + H2 / lD;
+        pullStage = 1;
+    }
+    if (feStage != 0) {  // a front end hop half done: finish it before anything reads its results
+        feIngestStep();
+        return false;
+    }
+    if (pullStage == 1) {
+        while (lDecNext < pullMEnd) {
+            if (feWr < lD * lDecNext - lHalf + lT) {
+                feIngestStep();
+                return false;
+            }
+            lowDecimateOne();
+        }
+        pullStage = 2;
+    }
+    if (pullStage == 2) {
+        if (feWr - feRd < pullCount) {
+            feIngestStep();
+            return false;
+        }
+    }
+    pullStage = 0;
+    for (int b = 0; b < pullCount; b += kLowBlk) {
+        const int n = std::min(kLowBlk, pullCount - b);
+        lowInterpBlock(lDec, kDecRing - 1, feRd + b, n);
+        for (int i = 0; i < n; i++) {
+            for (int c = 0; c < C; c++) chTmp[c] = feFifo[c][(feRd + b + i) & feMask] + -1.f * lBlk[c][i];
+            forwardTransform(chTmp.data());
+            for (int c = 0; c < C; c++) pullBuf[c][b + i] = chTmp[c];
+        }
+    }
+    feRd += pullCount;
+    return true;
 }
 
 void Source::pullEngine(int64_t pos, int count)
 {
-    if (!feValid) feStart(pos);
-    // The low band needs its whole frame around the centre this pull completes.
-    lowDecimateTo(floorDiv(feRd + count - H2, lD) + lM / 2 + 1 + H2 / lD);
-    while (feWr - feRd < count) feIngest();
-    for (int i = 0; i < count; i++) {
-        for (int c = 0; c < C; c++) chTmp[c] = feFifo[c][(feRd + i) & feMask];
-        lowInterpAll(lDec, kDecRing - 1, feRd + i, -1.f, chTmp.data());
-        forwardTransform(chTmp.data());
-        for (int c = 0; c < C; c++) pullBuf[c][i] = chTmp[c];
-    }
-    feRd += count;
+    pullPos = pos;
+    pullCount = count;
+    pullStage = 0;
+    while (!pullStep()) {}
 }
 
 }  // namespace bibby

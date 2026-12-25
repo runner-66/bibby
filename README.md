@@ -58,6 +58,25 @@ npm test --prefix web
 | [docs/integration.md](docs/integration.md) | wiring it into the DJ app |
 | [docs/testing.md](docs/testing.md) | how it is tested, and what is open |
 
+## Releases
+
+Each [release](../../releases) has prebuilt binaries. Every archive holds `bibby.h`, the license and this README.
+
+| file | contents |
+|---|---|
+| `bibby-<version>-linux-x86_64.tar.gz`, `-linux-arm64` | `bibby_run`, `libbibby.a`, `libbibby.so`, a CMake package. Needs glibc 2.34 or newer, nothing else |
+| `bibby-<version>-macos-universal.tar.gz` | the same for arm64 and x86_64 Macs, macOS 11 and up |
+| `bibby-<version>-windows-x64.zip`, `-windows-arm64` | `bibby_run.exe` (no Visual C++ runtime needed), `bibby_static.lib`, `bibby.dll` with its import library `bibby.lib` |
+| `bibby-<version>-android.zip` | `libbibby.so`, `libbibby.a` and `bibby_run` (for `adb shell`) per ABI, API 26 and up |
+| `bibby-<version>-ios.zip` | `Bibby.xcframework`: the static library for devices and the simulator, iOS 13 and up |
+| `bibby-<version>-wasm.zip` | `bibby_wasm.wasm`, the engine with its C API exported, for an AudioWorklet |
+| `bibby-bench-<version>.apk` | the Android app below |
+
+To make one, set the version in `CMakeLists.txt` (`project(bibby VERSION x.y.z)`), commit, and push a tag
+`vx.y.z`. `.github/workflows/release.yml` builds and tests everything and publishes the release once every
+file is uploaded. A tag like `v0.2.0-rc1` makes a pre-release. The APK is signed with the keystore in the
+repository secrets named at the top of that file; without them each release gets a different debug key.
+
 ## Building
 
 ```sh
@@ -66,10 +85,11 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C build
 build/bibby_tests
 
-# Android (needs the NDK, not tested yet)
-cmake -B build-android \
+# Android (needs the NDK, r30 is what CI uses). arm64-v8a, armeabi-v7a, x86_64 and x86, API 26 and up
+cmake -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26
+ninja -C build-android   # -> libbibby.so, only the C API exported. Add -DBIBBY_TOOLS=ON for the tests and benchmark
 
 # iOS (needs Xcode on a Mac, not tested yet)
 cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64
@@ -83,16 +103,21 @@ Build options:
 
 | option | default | what it does |
 |---|---|---|
-| `BIBBY_TOOLS` | ON | CLI, tests, benchmark |
-| `BIBBY_BUILD_SHARED` | ON on Android | also build `libbibby.so` or `bibby.dll`, exporting only the C API, for a JNI wrapper |
+| `BIBBY_TOOLS` | ON, OFF on Android, iOS and wasm | CLI, tests, benchmark. On Android they are programs for `adb shell` |
+| `BIBBY_BUILD_SHARED` | ON on Android | also build `libbibby.so` or `bibby.dll`, exporting only the C API, for a JNI wrapper. With MSVC the static library is always `bibby_static.lib`, so it never clashes with the DLL's import library `bibby.lib` |
 | `BIBBY_WARNINGS` | ON | `-Wall -Wextra -Wshadow` (`/W4` on MSVC) on every target |
 | `BIBBY_WERROR` | OFF | warnings are errors, as in CI |
 | `BIBBY_SANITIZE` | OFF | AddressSanitizer and UBSan, GCC and Clang |
 | `BIBBY_INSTALL` | ON at top level | `cmake --install build --prefix DIR` installs the library, `bibby.h`, `bibby_run` and a CMake package |
 
 Windows: `cmake -B build -A x64 && cmake --build build --config Release`. CI (`.github/workflows/ci.yml`)
-builds with GCC and Clang, runs the tests under the sanitizers, builds with MSVC, and builds and tests the
-web demo with Emscripten.
+builds with GCC and Clang, runs the tests under the sanitizers, builds with MSVC, builds and tests the
+web demo with Emscripten, builds the library for the four Android ABIs, and runs the tests on an x86 emulator.
+
+`android/` is a small app for trying the engine on a phone: pick a file, play it and move the controls like in the
+web demo. It shows how long the audio callback takes and whether the stream underruns. Build it with
+`cd android && ./gradlew assembleRelease` (JDK 17 or newer, the Android SDK in `ANDROID_HOME`) and install the
+APK. Take numbers from the release build.
 
 The core also builds with `-fno-exceptions -fno-rtti`. If you build it without CMake, pass
 `-fno-math-errno -fno-trapping-math` as well. Without them the per-bin loops don't vectorise, and

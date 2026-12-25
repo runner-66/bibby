@@ -1,3 +1,17 @@
+# Copyright 2026 runner-66.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """
 Kicks and 808 bass through Bibby, against the original and an ideal render.
 
@@ -17,19 +31,6 @@ b808   saturated 808 notes with glides, against an ideal stretched rendering of 
   coh    harmonic shape: how steady the phases of harmonics 2 and 3 stay against the
          fundamental (1 keeps the waveform shape, 0 is random)
 k808   kicks on the 808 note starts: punch, pre, and coh of the 808 between the kicks
-
-Copyright 2026 runner-66.
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
 """
 import os
 import sys

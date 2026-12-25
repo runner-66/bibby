@@ -1,20 +1,21 @@
+/*
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 // Resampler (32-tap sinc) from the vocoder FIFO to the host output, and the crossfade tail
 // kept for seeks and resyncs.
-
-/*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
 
 #include "source.h"
 
@@ -22,6 +23,7 @@ namespace bibby {
 
 void Source::captureTail(int fade)
 {
+    BIBBY_PROF(P_PRIME);
     if (fade <= 0) {
         tailLeft = 0;
         return;
@@ -30,7 +32,15 @@ void Source::captureTail(int fade)
     if (!primed) return;
     // A frame may be half overlap-added (some channels done). Finish it, so every channel
     // and the shared weights describe the same frames.
-    if (unit == U_ROT && unitCh > 0) {
+    if (unit == U_ROT && (unitCh > 0 || rotStep > 0)) {
+        // the channel in progress first, from the step it is at (rotStep says which is next, and 1 or more means
+        // its grains are done or there were none)
+        if (rotStep > 0) {
+            if (rotStep <= 1) unitRot(unitCh);
+            if (rotStep <= 2) bandOla(unitCh);
+            lowSynth(unitCh++);
+            rotStep = 0;
+        }
         while (unitCh < C) unitRotOla(unitCh++);
         finishPass();
     }
@@ -87,6 +97,7 @@ void Source::captureTail(int fade)
 
 void Source::render(float **out, int off, int m)
 {
+    BIBBY_PROF(P_RENDER);
     for (int i = 0; i < m; i++) {
         const int64_t xi = (int64_t)std::floor(resPos);
         const double frac = resPos - (double)xi;

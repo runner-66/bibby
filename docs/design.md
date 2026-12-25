@@ -209,7 +209,8 @@ would alias when pitching up, the filter can have a fixed length at any speed.
 | 64-tap sinc | 0.0 dB | 0.0 dB |
 
 Around 20 kHz the 32-tap filter is still imperfect. The table holds 128 positions between two
-samples. More positions made no measurable difference.
+samples. More positions made no measurable difference. A 16-tap option saved only 2 to 3% of the
+whole engine on a Pixel 9a, because most of the resampler's cost is per sample, not per tap.
 
 ### Accurate playback at 1.0x
 

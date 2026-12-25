@@ -1,19 +1,20 @@
-// Low band: the bass on a frame twice as long, with its own vocoder and the kick lock.
-
 /*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Low band: the bass on a frame twice as long, with its own vocoder and the kick lock.
 
 #include "source.h"
 
@@ -42,6 +43,10 @@ void Source::lowInit()
     for (int i = 0; i < lT; i++) lH[i] = (float)(h[i] / sum);
     lP = ((lT + lD - 1) / lD + 7) / 8 * 8;
     lG.assign(lD * lP, 0.f);
+    lBlk.assign(C, kLowBlk);
+    for (auto *vec : {&eNorm, &eHbNorm, &ePeak}) vec->assign(kLowBlk, 0.f);
+    eMasked.assign(kLowBlk, 0);
+    lBlkX.assign(kLowBlk / lD + lP + 1, 0.f);
     for (int fp = 0; fp < lD; fp++)
         for (int t = 0; t < lP; t++)
             if (fp + lD * t < lT) lG[fp * lP + lP - 1 - t] = (float)(lD * h[fp + lD * t] / sum);
@@ -124,33 +129,71 @@ void Source::buildLowWindows(WinSet &w, int p, bool comp)
         }
 }
 
-void Source::lowDecimateTo(int64_t mEnd)
+void Source::lowInterpBlock(const Vec2<float> &rings, int mask, int64_t j, int count)
 {
-    while (lDecNext < mEnd) {
-        const int64_t p0 = lD * lDecNext - lHalf;
-        while (feWr < p0 + lT) feIngest();
-        const int64_t o = lDecNext & (kDecRing - 1);
-        if (p0 >= 0 && (p0 & feMask) + lT <= feMask + 1) {
-            int c = 0;
-            for (; c + 1 < C; c += 2)
-                dotPair(lH.data(), feFifo[c].data() + (p0 & feMask), feFifo[c + 1].data() + (p0 & feMask), lT,
-                        lDec[c][o], lDec[c + 1][o]);
-            if (c < C) lDec[c][o] = dotN(lH.data(), feFifo[c].data() + (p0 & feMask), lT);
-        } else {
-            for (int c = 0; c < C; c++) {
-                const float *x = feFifo[c].data();
-                float s = 0.f;
-                for (int i = 0; i < lT; i++)
-                    if (p0 + i >= 0) s += lH[i] * x[(p0 + i) & feMask];
-                lDec[c][o] = s;
+    // Positions one phase apart in the polyphase filter read consecutive ring samples, so per phase the
+    // interpolation is a plain FIR over the ring. It runs tap by tap over those positions, which vectorises.
+    // Each output keeps dotN's eight partial sums and their order, the same sum as a dotN per position.
+    const int64_t a0 = j + lHalf, m0 = a0 >> lDSh, mLast = (a0 + count - 1) >> lDSh;
+    const int64_t s0 = m0 - lP + 1;
+    const int span = (int)(mLast - s0 + 1);
+    for (int c = 0; c < C; c++) {
+        const float *ring = rings[c].data();
+        float *x = lBlkX.data(), *out = lBlk[c].data();
+        if ((s0 & mask) + span <= mask + 1) std::memcpy(x, ring + (s0 & mask), sizeof(float) * (size_t)span);
+        else
+            for (int t = 0; t < span; t++) x[t] = ring[(s0 + t) & mask];
+        for (int p = 0; p < lD; p++) {
+            const int i0 = (int)((p - a0) & (lD - 1));
+            if (i0 >= count) continue;
+            const int n = (count - 1 - i0) / lD + 1;
+            const float *g = lG.data() + p * lP;
+            const float *xb = x + (((a0 + i0) >> lDSh) - m0);
+            for (int e0 = 0; e0 < n; e0 += kLowTile) {
+                const int en = std::min(kLowTile, n - e0);
+                float s[8][kLowTile];
+                for (int k = 0; k < 8; k++)
+                    for (int e = 0; e < en; e++) s[k][e] = 0.f + g[k] * xb[e0 + e + k];
+                for (int t = 8; t < lP; t += 8)
+                    for (int k = 0; k < 8; k++) {
+                        const float gk = g[t + k];
+                        const float *xt = xb + e0 + t + k;
+                        for (int e = 0; e < en; e++) s[k][e] += gk * xt[e];
+                    }
+                for (int e = 0; e < en; e++)
+                    out[i0 + (e0 + e) * lD] =
+                        ((s[0][e] + s[4][e]) + (s[1][e] + s[5][e])) + ((s[2][e] + s[6][e]) + (s[3][e] + s[7][e]));
             }
         }
-        lDecNext++;
     }
+}
+
+// One sample of the decimated low band, at lDecNext. The front end must reach lD * lDecNext - lHalf + lT.
+void Source::lowDecimateOne()
+{
+    const int64_t p0 = lD * lDecNext - lHalf;
+    const int64_t o = lDecNext & (kDecRing - 1);
+    if (p0 >= 0 && (p0 & feMask) + lT <= feMask + 1) {
+        int c = 0;
+        for (; c + 1 < C; c += 2)
+            dotPair(lH.data(), feFifo[c].data() + (p0 & feMask), feFifo[c + 1].data() + (p0 & feMask), lT,
+                    lDec[c][o], lDec[c + 1][o]);
+        if (c < C) lDec[c][o] = dotN(lH.data(), feFifo[c].data() + (p0 & feMask), lT);
+    } else {
+        for (int c = 0; c < C; c++) {
+            const float *x = feFifo[c].data();
+            float s = 0.f;
+            for (int i = 0; i < lT; i++)
+                if (p0 + i >= 0) s += lH[i] * x[(p0 + i) & feMask];
+            lDec[c][o] = s;
+        }
+    }
+    lDecNext++;
 }
 
 void Source::lowAnalyse()
 {
+    BIBBY_PROF(P_LOW);
     const int64_t mc = floorDiv(feRd - H2, lD);
     for (int t = 0; t < lM; t++) {
         const int64_t m = mc - lM / 2 + t;
@@ -275,6 +318,7 @@ void Source::kickPop()
 
 void Source::kickFrame()
 {
+    BIBBY_PROF(P_LOW);
     if (kPhase == 3) kPhase = 0;
     kickScan();
     const double a = (double)(feRd - H2), c = (double)sCur, reach = (double)lS * lD;
@@ -335,6 +379,7 @@ void Source::kickFrame()
 
 void Source::lowPolar()
 {
+    BIBBY_PROF(P_LOW);
     const int HaL = Ha / lD;
     const double expect = kTwoPi * HaL / lM;
     const float *xr = lXmr[0].data(), *xi = lXmi[0].data();
@@ -347,6 +392,7 @@ void Source::lowPolar()
 
 void Source::lowPhase()
 {
+    BIBBY_PROF(P_LOW);
     const double HsL = lastHs / (double)lD;
     if (frameCount == 0) {
         std::fill(lTh.begin(), lTh.end(), 0.f);  // a fresh stream starts at the analysis phases
@@ -371,6 +417,7 @@ void Source::lowPhase()
 
 void Source::lowPeaks()
 {
+    BIBBY_PROF(P_LOW);
     const float *m = lMag.data();
     float top = 0.f;
     for (int j = 0; j < lNB; j++) top = std::max(top, m[j]);
@@ -437,6 +484,7 @@ void Source::lowChoose()
 
 void Source::lowRotations()
 {
+    BIBBY_PROF(P_LOW);
     double gain2 = 1.0, rampK = 0.0;
     transientParams(gain2, rampK);
     const bool unity = noStretch();
@@ -484,6 +532,7 @@ void Source::lowRotations()
 
 void Source::lowSynth(int c)
 {
+    BIBBY_PROF(P_LOW);
     const float *xr = lXmr[c].data(), *xi = lXmi[c].data();
     const float *kr = kXr[c].data(), *ki = kXi[c].data();
     float *yr = lYr.data(), *yi = lYi.data();
@@ -548,6 +597,7 @@ void Source::lowSynth(int c)
 
 void Source::lowFinalize(int64_t vEnd)
 {
+    BIBBY_PROF(P_LOW);
     for (; lFinNext < vEnd; lFinNext++) {
         const int i = (int)(lFinNext & (kLowRing - 1));
         const float g = 1.0f / std::max(lOlaW[i], kMinWeight);

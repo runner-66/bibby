@@ -1,3 +1,17 @@
+# Copyright 2026 runner-66.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 cmake_minimum_required(VERSION 3.16)
 project(bibby VERSION 0.1.0 LANGUAGES CXX)
 
@@ -77,6 +91,10 @@ set(BIBBY_SOURCES src/api.cpp src/engine.cpp src/frontend.cpp src/grains.cpp src
 add_library(bibby STATIC ${BIBBY_SOURCES})
 bibby_engine(bibby)
 set_target_properties(bibby PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# With MSVC the DLL's import library is bibby.lib too, and the two would overwrite each other
+if(MSVC)
+  set_target_properties(bibby PROPERTIES OUTPUT_NAME bibby_static)
+endif()
 
 if(BIBBY_BUILD_SHARED)
   add_library(bibby_shared SHARED ${BIBBY_SOURCES})

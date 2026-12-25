@@ -1,3 +1,19 @@
+/*
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 // Bibby: phase-vocoder time stretcher.
 //
 // Layout of one stream:
@@ -31,21 +47,6 @@
 //
 // Nothing allocates after init().
 
-/*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
-
 #pragma once
 
 #include "bibby.h"
@@ -61,6 +62,10 @@
 #include "fft.h"
 #include "limiter.h"
 
+#ifdef BIBBY_PROFILE
+#include <chrono>
+#endif
+
 #ifdef BIBBY_TRACE
 #include <cstdio>
 #define TRACE(...) std::fprintf(stderr, __VA_ARGS__)
@@ -70,7 +75,81 @@
 
 namespace bibby {
 
+// Time per stage, for measuring on devices. Builds with BIBBY_PROFILE count the time between a scope's start and
+// end into its slot, minus the scopes nested inside it. Other builds compile the scopes out.
+enum ProfSlot {
+    P_CALL,    // the rest of bibby_process: scheduling, position control
+    P_BEGIN,   // unitBegin without what follows
+    P_FRONT,   // front end: formant stage and the high-passed copy
+    P_EMIT,    // overlap-add to FIFO, channel transform back, limiter
+    P_ANA,     // analysis FFTs
+    P_POLAR,   // magnitudes, phases, frequencies
+    P_PEAKS,   // peak picking
+    P_TRANS,   // transient states
+    P_PHASE,   // phase synthesis and rotation
+    P_BAND,    // crisp highs
+    P_ROT,     // rotation of every channel, inverse FFT, overlap-add
+    P_LOW,     // low band and kick lock
+    P_RENDER,  // resampler and crossfade
+    P_PRIME,   // prime and resync
+    // Parts of crisp highs and of the rotation, timed apart (each is nested in P_BAND or P_ROT, which keep the rest)
+    P_MARKS,    // pitch mark placement
+    P_GRAINS,   // grain FIR
+    P_BANDOLA,  // masked grain band: forward FFT, mask, inverse FFT, overlap-add
+    P_ROTFFT,   // the inverse FFT of the rotation
+    P_FEFFT,    // the front end's FFTs (formant stage and high-passed copy)
+    P_FEENV,    // the formant envelope and warp
+    P_SLOTS
+};
+
+#ifdef BIBBY_PROFILE
+struct Profile {
+    double ns[P_SLOTS] = {};
+    // Time per scheduler unit (see Source::unitIndex): count, total and slowest, in ns
+    static constexpr int kUnits = 14;
+    int64_t unitCount[kUnits] = {};
+    double unitNs[kUnits] = {}, unitMax[kUnits] = {};
+    int cur = P_CALL, depth = 0;
+    int64_t t = 0;
+    static int64_t now()
+    {
+        return (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+};
+struct ProfScope {
+    Profile &p;
+    int prev;
+    ProfScope(Profile &pr, int slot) : p(pr), prev(pr.cur)
+    {
+        const int64_t t = Profile::now();
+        if (p.depth++ > 0) p.ns[p.cur] += (double)(t - p.t);
+        p.cur = slot;
+        p.t = t;
+    }
+    ~ProfScope()
+    {
+        const int64_t t = Profile::now();
+        p.ns[p.cur] += (double)(t - p.t);
+        p.cur = prev;
+        p.t = t;
+        p.depth--;
+    }
+    ProfScope(const ProfScope &) = delete;
+    ProfScope &operator=(const ProfScope &) = delete;
+};
+#define BIBBY_PROF_NAME2(a, b) a##b
+#define BIBBY_PROF_NAME(a, b) BIBBY_PROF_NAME2(a, b)
+#define BIBBY_PROF(slot) ProfScope BIBBY_PROF_NAME(profScope_, __LINE__)(prof, slot)
+#else
+#define BIBBY_PROF(slot) ((void)0)
+#endif
+
 struct Source {
+#ifdef BIBBY_PROFILE
+    Profile prof;
+#endif
     // ---- tuning constants ----
     // Frequencies are in Hz and hold at every rate. The low band's are fractions of its own rate
     // (in_rate / lD) or FFT (lM bins), which is the same band at every rate up to the steps of
@@ -120,8 +199,11 @@ struct Source {
     double hsAcc = 0;        // fractional synthesis hop accumulator
     int64_t emitted = 0;     // vocoder samples moved from OLA to FIFO
     double resPos = 0;       // resampler read position, vocoder index
-    double credit = 0;
-    int resyncsThisCall = 0;  // scheduler credit, in units
+    double credit = 0;       // scheduler credit, in units
+    // Where in its hop this engine's work starts after a prime, as a share of the hop. Engines with the same
+    // settings (stems of one track) otherwise run their large units in the same call.
+    double creditStart = 0;
+    int resyncsThisCall = 0;
 
     // geometry
     int Ha = 0, passes = 1, pass = 0;
@@ -137,9 +219,10 @@ struct Source {
     bool bypassPeaks = false;
 
     // scheduler
-    enum Unit { U_BEGIN, U_ANA, U_POLAR, U_PEAKS, U_TRANS, U_PHASE, U_BAND, U_ROT };
+    enum Unit { U_BEGIN, U_ANA, U_POLAR, U_PEAKS, U_TRANS, U_PHASE, U_BAND, U_ROT, U_PULL };
     Unit unit = U_BEGIN;
     int unitCh = 0;
+    int rotStep = 0;  // within U_ROT, for channel unitCh: 0 grains, 1 rotate and overlap-add, 2 grain band, 3 low band
 
     // ---- buffers ----
     RealFFT fft;
@@ -178,14 +261,23 @@ struct Source {
     double formantF = 1.0;  // formant argument, the envelope moves by 1/f
     int feM = 0, feH = 0, feK = 0;
     RealFFT feFft;
+    RealFFT feFftS;                         // feM / 2 points, for dct1
+    Vec<float> feDSin, feDCos, feDy, feDT;  // dct1: tables, folded input, the cepstrum
+
     Vec<float> feWin, feLift;
     int feLiftK = 0;  // the lifter length feLift holds now
     Vec<int> fePk;    // scratch: spacings of the strong peaks of a frame
     Vec2<float> feBuf, feAcc, feFifo, feIn;
-    Vec<float> feT, feT2, feXr, feXi, feA, feS, feEnv, feCr, feCi, feU;
+    Vec<float> feT, feT2, feXr, feXi, feA, feS, feEnv, feCr, feCi;
     int64_t feMask = 0, feWr = 0, feRd = 0, fePos = 0;
     int feFrames = 0;
     bool feValid = false;
+    // The front end hop and the pull that wraps it run in slices (feIngestStep, pullStep). Where they are:
+    int feStage = 0, feCh = 0;  // feIngestStep: 0 start, 1 channels, 2 end
+    bool feWarpOn = false;      // formant stage on for this hop
+    double feFormant = 1.0;     // formant argument for this hop
+    int pullStage = 0, pullCount = 0;
+    int64_t pullPos = 0, pullMEnd = 0;
     int64_t feIter = 0, feEnvCalls = 0;
     int64_t feOrigin = 0;  // input position of front-end sample 0
 
@@ -210,6 +302,17 @@ struct Source {
     Vec<float> hpMono;                   // plain channel sum, what the marks are placed on
     RealFFT gFft;
     Vec<float> gA, gB, gAr, gAi, gBr, gBi, gFade;
+    static constexpr int kGrainTile = 64;  // grain outputs per tile in makeGrains
+    Vec<float> gXs;                        // the source span of one tile
+    // The grains of one frame, listed once and then filtered for each channel
+    struct Grain {
+        int64_t t0 = 0, t1 = 0, t2 = 0, di = 0;  // output range (fade-in to t1, body to t2) and whole-sample delay
+        double S = 0, len = 0, a = 0;            // start, length, fade-in length
+        float w[kTaps] = {};                     // the taps for the grain's fractional delay
+    };
+    static constexpr int kMaxGrains = 80;  // a hop of N/2 at the shortest grain, N/128, is 64
+    Vec<Grain> grains;
+    int nGrains = 0;
     Vec2<float> gOut;    // [C][2N] stretched highs on the vocoder time line
     double gW = 0;       // vocoder position of the next grain's mark, fractional
     double gFadeIn = 0;  // its fade-in length
@@ -375,14 +478,18 @@ struct Source {
     // (within 20 dB of the frame's largest). Dense spectra keep feK.
     int lifterLength(const float *A, int Hh);
 
+    void dct1(const float *x, float *T, int nz);
     void trueEnvelope(const float *xr, const float *xi);
 
     void feWarp(float *xr, float *xi);
 
     void feIngest();
+    bool feIngestStep();
+    void feChannel(int c);
 
     // The next `count` samples for the engine, channel-transformed, into pullBuf.
     void pullEngine(int64_t pos, int count);
+    bool pullStep();
 
     // ---- grain path ----
     // Marks: each new mark goes where the sound looks most like it did at the last
@@ -395,6 +502,7 @@ struct Source {
 
     // Grains: extend the stretched highs until they cover vocoder index `upto`.
     void makeGrains(double upto);
+    void grainsChannel(int c);
 
     // Highest bin the grain path's crossover is set within: the reference Nyquist or this
     // rate's own, whichever is lower.
@@ -421,13 +529,21 @@ struct Source {
 
     void buildLowWindows(WinSet &w, int p, bool comp);
 
-    // Dec(x) up to low-rate sample mEnd (exclusive). Sample m is centred on front-end sample lD*m.
-    void lowDecimateTo(int64_t mEnd);
+    // Dec(x) at low-rate sample lDecNext, which is centred on front-end sample lD*lDecNext.
+    void lowDecimateOne();
 
     // I(ring) at full-rate sample j, for every channel, added to acc with sign sg. Each ring
     // holds low-rate samples, and sample m sits at j = lD*m. The taps are shared, so pairs of
     // channels go through one loop.
-    void lowInterpAll(const Vec2<float> &rings, int mask, int64_t j, float sg, float *acc) const;
+    // The low band back at the input rate, through the polyphase filter lG: lBlk[c][i] for position j + i,
+    // read from rings[c] (mask is its size - 1), for count positions up to kLowBlk
+    void lowInterpBlock(const Vec2<float> &rings, int mask, int64_t j, int count);
+    static constexpr int kLowBlk = 256;  // positions per lowInterpBlock call
+    static constexpr int kLowTile = 64;  // outputs of one phase per tile in lowInterpBlock
+    Vec2<float> lBlk;                    // [C][kLowBlk], also emitUpTo's output span
+    Vec<float> eNorm, eHbNorm, ePeak;    // [kLowBlk] emitUpTo: per sample OLA norms and linked peak
+    Vec<uint8_t> eMasked;                // [kLowBlk] emitUpTo: the limiter's mask per sample
+    Vec<float> lBlkX;                    // one channel's span of the ring
 
     // Frame of the low band around the current frame centre, every channel .
     void lowAnalyse();
@@ -532,14 +648,46 @@ struct Source {
     // Unit: phase synthesis, channel 0 decides
     void unitPhase();
 
-    // Unit: apply the shared rotation to channel c, IFFT, overlap-add
+    // Unit: apply the shared rotation to channel c, IFFT, overlap-add. The grain band and the low band follow as
+    // units of their own (bandOla, lowSynth), so no single unit is a rotation and two more FFTs.
+    void unitRot(int c);
+    // All four for channel c in one go, for finishing a half-done frame
     void unitRotOla(int c);
+    // The step of U_ROT that runs next: 0 (the grains) is skipped when the frame has none
+    int rotStepNow() const { return rotStep == 0 && !bandOn ? 1 : rotStep; }
 
     // ===================================================================================
     // Scheduler
-    int unitsPerHop() const { return 5 + 2 * C; }
+    // Units the scheduler spends on one pass of the vocoder. Credit is earned at this rate, so it has to match what
+    // runs: a count that is too high leaves every engine at its credit cap, working in one burst, and engines in
+    // step with each other make the worst blocks. Every pass runs begin, phase, band (its own unit with crisp
+    // highs on), and per channel the rotation and the low band, with the grains and the grain band as units of
+    // their own when the frame has grains. Pass 0 also runs the C analyses, polar, peaks and transients, and the
+    // pull of a hop: for each hop of input the front end takes, a slice per channel and two more, or one slice
+    // without the formant stage and crisp highs (its first slice runs with begin).
+    double unitsPerHop() const
+    {
+        const int perHop = formantF != 1.0 || crisp > 0 ? C + 2 : 1;
+        const double pull = perHop * (Ha > 0 ? Ha / (double)feH : 1.0);
+        return 2 + (crisp > 0 ? 1 : 0) + (bandOn ? 4 : 2) * C + (C + 3 + pull) / std::max(passes, 1);
+    }
 
+    void unitBeginPulled();
+    void beginFinish(double dist);
     void runUnit();
+    void runUnitBody();
+#ifdef BIBBY_PROFILE
+    // Which unit the next runUnit is: 0 begin, 1 ana, 2 polar, 3 peaks, 4 trans, 5 phase, 6 band, 7 rotate, 8 pull,
+    // 9 prime, 10 resync, 11 grain band overlap-add, 12 low band synthesis,
+    // 13 grains of a channel
+    int unitIndex() const
+    {
+        if (resyncPending) return 10;
+        if (!primed) return 9;
+        if (unit == U_ROT) return rotStepNow() == 0 ? 13 : rotStepNow() == 1 ? 7 : rotStepNow() == 2 ? 11 : 12;
+        return (int)unit;
+    }
+#endif
 
     void finishPass();
 
@@ -579,30 +727,6 @@ inline void Source::inverseTransform(float *y) const
     } else if (C > 2) {
         for (int c = 0; c < C - 1; c++) y[c] = y[c] - y[c + 1];
     }
-}
-
-inline void Source::lowInterpAll(const Vec2<float> &rings, int mask, int64_t j, float sg, float *acc) const
-{
-    const int64_t a = j + lHalf, m1 = a >> lDSh;
-    const int phase = (int)(a - lD * m1);
-    const int64_t base = (m1 - lP + 1) & mask;
-    const float *__restrict g = lG.data() + phase * lP;
-    const bool wraps = base + lP > mask + 1;
-    float t0[64], t1[64];
-    auto src = [&](int c, float *t) -> const float * {
-        const float *ring = rings[c].data();
-        if (!wraps) return ring + base;
-        for (int k = 0; k < lP; k++) t[k] = ring[(base + k) & mask];
-        return t;
-    };
-    int c = 0;
-    for (; c + 1 < C; c += 2) {
-        float o0 = 0.f, o1 = 0.f;
-        dotPair(g, src(c, t0), src(c + 1, t1), lP, o0, o1);
-        acc[c] += sg * o0;
-        acc[c + 1] += sg * o1;
-    }
-    if (c < C) acc[c] += sg * dotN(g, src(c, t0), lP);
 }
 
 }  // namespace bibby

@@ -7,6 +7,7 @@ Run from the project folder. The Python tools need numpy.
 | `cmake -B build -G Ninja && ninja -C build` | build |
 | `build/bibby_tests` | unit tests |
 | `build/bibby_bench` | CPU use and worst block. `spikes` measures the worst block while the controls move, at 44.1, 96 and 384 kHz. Any other argument turns crisp highs on |
+| `tools/android-run-tests.sh build-android-x86_64/bibby_tests` | the unit tests on a phone or emulator that `adb` sees. Build with the NDK toolchain and `-DBIBBY_TOOLS=ON` first (README) |
 | `./run_tests.sh` | renders the test corpus (made by `tools/gen_signals.py`) into `out/bibby` and `out/bibbyfull`, with metrics per render and a table in `REPORT.txt` |
 | `python3 -I tools/analyze.py compare A.wav B.wav` | two renders of the same job against each other, for comparing builds |
 | `python3 -I tools/click_metrics.py` | single clicks |
@@ -24,7 +25,18 @@ pre-echo, tremolo and vibrato at 2x, crisp highs, block-size independence and al
 `testRateEquality` renders the same sound at 48, 96, 192 and 384 kHz and checks that the band
 levels match 48 kHz more closely than -80 dB of added noise does.
 
+## Android
+
+CI builds the library for arm64-v8a, armeabi-v7a, x86_64 and x86 with warnings as errors, checks that
+`libbibby.so` exports only the C API, and runs `bibby_tests` on an x86_64 emulator as a 64 bit and a 32 bit
+program. The ARM builds are built and never run there. By hand, the arm64 build of `bibby_tests` also passed in
+an x86_64 emulator's ARM translation, which takes 8 minutes. The armeabi-v7a build has not been run anywhere.
+
+The app in `android/` is for measuring a real device: its stats show the audio callback's load as a share of one
+core, the slowest callback against the length of a burst, late callbacks and stream underruns. An emulator on a
+desktop CPU runs the engine at desktop speed, so its numbers say nothing about a phone.
+
 ## Not tested
 
-- Android, iOS and web builds.
-- Phone CPU and battery use.
+- iOS.
+- Battery use. Phone CPU load has been measured on one phone, a Pixel 9a, with the app in `android/`.

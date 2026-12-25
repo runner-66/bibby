@@ -1,0 +1,269 @@
+# Builds the release binaries and publishes them as a GitHub release when a version tag is pushed:
+#
+#   1. set the version in CMakeLists.txt (project(bibby VERSION x.y.z)) and commit
+#   2. git tag vx.y.z && git push origin vx.y.z
+#
+# A tag with a suffix (v0.2.0-rc1) makes a pre-release. The release is a draft until every job has uploaded its
+# files, so a failed build leaves a draft to delete, never a release with files missing. The web demo is not part
+# of a release (it is on GitHub Pages, see ci.yml); the wasm engine module is.
+#
+# The demo APK is signed with the keystore in the repository secrets ANDROID_KEYSTORE_BASE64 (the .jks file,
+# base64), ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD. Without them it gets a debug key
+# made on the runner, which changes every release, so an update has to uninstall the last one first.
+
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  NDK: 30.0.16248370 # the same as ci.yml and android/app/build.gradle.kts
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Check the tag against the project version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          want=$(sed -n 's/^project(bibby VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [ "${tag%%-*}" != "$want" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match the version in CMakeLists.txt ($want)"
+            exit 1
+          fi
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag $pre \
+            --title "Bibby ${GITHUB_REF_NAME#v}" --generate-notes
+
+  # bibby_run, the static and shared libraries, bibby.h and the CMake package, for Linux and macOS
+  unix:
+    needs: create
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        include:
+          # 22.04, so the binaries run on distributions with a glibc as old as 2.35
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: ubuntu-22.04-arm, name: linux-arm64 }
+          - { os: macos-latest, name: macos-universal }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Build
+        run: |
+          # lib/ on every system (Fedora-like ones would pick lib64/), so the archives have one layout
+          flags=(-DCMAKE_BUILD_TYPE=Release -DBIBBY_BUILD_SHARED=ON -DCMAKE_INSTALL_LIBDIR=lib)
+          if [ "$RUNNER_OS" = macOS ]; then
+            flags+=("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0)
+          else
+            # No dependency on the libstdc++ of the system the binaries end up on
+            flags+=("-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
+                    "-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc")
+          fi
+          cmake -B build "${flags[@]}"
+          cmake --build build --parallel
+      - run: build/bibby_tests
+      - name: Package
+        run: |
+          dir="bibby-${GITHUB_REF_NAME#v}-${{ matrix.name }}"
+          cmake --install build --strip --prefix "$dir"
+          cp LICENSE.txt README.md "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+          echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+
+  # The libraries as the usual MSVC builds (DLL runtime) and bibby_run.exe with the runtime linked in, so it runs
+  # without the Visual C++ redistributable. arm64 is cross-compiled on x64 and not run.
+  windows:
+    needs: create
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        include:
+          - { arch: x64, name: windows-x64 }
+          - { arch: ARM64, name: windows-arm64 }
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Build the libraries
+        run: |
+          cmake -B build -A ${{ matrix.arch }} -DBIBBY_BUILD_SHARED=ON -DBIBBY_TOOLS=OFF
+          cmake --build build --config Release --parallel
+      - name: Build bibby_run and the tests with the static runtime
+        run: |
+          cmake -B build-tools -A ${{ matrix.arch }} -DBIBBY_INSTALL=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build build-tools --config Release --parallel --target bibby_run bibby_tests
+      - if: matrix.arch == 'x64'
+        run: build-tools/Release/bibby_tests.exe
+      - name: Package
+        run: |
+          dir="bibby-${GITHUB_REF_NAME#v}-${{ matrix.name }}"
+          cmake --install build --config Release --prefix "$dir"
+          mkdir -p "$dir/bin"
+          cp build-tools/Release/bibby_run.exe "$dir/bin/"
+          cp LICENSE.txt README.md "$dir/"
+          7z a -tzip "$dir.zip" "$dir" > /dev/null
+          echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+
+  # libbibby.so (only the C API exported), libbibby.a and bibby_run (for adb shell) for every ABI, in one archive
+  android:
+    needs: create
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;$NDK" > /dev/null
+      - name: Build and package
+        run: |
+          dir="bibby-${GITHUB_REF_NAME#v}-android"
+          nm="$ANDROID_HOME/ndk/$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            cmake -B "build-$abi" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBIBBY_TOOLS=ON \
+                  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK/build/cmake/android.toolchain.cmake" \
+                  -DANDROID_ABI=$abi -DANDROID_PLATFORM=android-26
+            cmake --build "build-$abi" --target bibby bibby_shared bibby_run
+            extra=$("$nm" -D --defined-only "build-$abi/libbibby.so" | awk '{print $3}' | grep -v '^bibby_' || true)
+            test -z "$extra" || { echo "libbibby.so exports more than the C API:"; echo "$extra"; exit 1; }
+            cmake --install "build-$abi" --strip --prefix "$dir/$abi"
+          done
+          cp LICENSE.txt README.md "$dir/"
+          zip -qr "$dir.zip" "$dir"
+          echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+
+  # The demo and bench app in android/
+  android-app:
+    needs: create
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;$NDK" "cmake;3.22.1" "platforms;android-37.0" > /dev/null
+      - name: Build
+        working-directory: android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          BIBBY_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BIBBY_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BIBBY_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export BIBBY_KEYSTORE="$RUNNER_TEMP/release.jks"
+          else
+            echo "::warning::No keystore in the secrets: the APK is signed with a debug key made on this runner"
+          fi
+          ./gradlew assembleRelease -PbibbyVersionName="${GITHUB_REF_NAME#v}" -PbibbyVersionCode=${{ github.run_number }}
+          rm -f "$RUNNER_TEMP/release.jks"
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk="bibby-bench-${GITHUB_REF_NAME#v}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$apk"
+          gh release upload "$GITHUB_REF_NAME" "$apk" --repo "$GITHUB_REPOSITORY" --clobber
+
+  # libbibby.a for devices and the simulator (arm64 and x86_64) as one XCFramework
+  ios:
+    needs: create
+    permissions:
+      contents: write
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Build
+        run: |
+          cmake -B build-device -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS \
+                -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+          cmake --build build-device --parallel --target bibby
+          cmake -B build-sim -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator \
+                "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+          cmake --build build-sim --parallel --target bibby
+      - name: Package
+        run: |
+          dir="bibby-${GITHUB_REF_NAME#v}-ios"
+          mkdir -p "$dir" headers
+          cp include/bibby.h headers/
+          xcodebuild -create-xcframework -library build-device/libbibby.a -headers headers \
+                     -library build-sim/libbibby.a -headers headers -output "$dir/Bibby.xcframework"
+          cp LICENSE.txt README.md "$dir/"
+          zip -qry "$dir.zip" "$dir"
+          echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+
+  # The engine as a plain wasm module with C exports (bibby_wasm.wasm), for an AudioWorklet. Not the demo.
+  wasm:
+    needs: create
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 7.0.5
+          "$RUNNER_TEMP/emsdk/emsdk" activate 7.0.5
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build and package
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcmake cmake -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
+          ninja -C build-wasm bibby_wasm
+          dir="bibby-${GITHUB_REF_NAME#v}-wasm"
+          mkdir -p "$dir/include"
+          cp build-wasm/bibby_wasm.wasm "$dir/"
+          cp include/bibby.h "$dir/include/"
+          cp LICENSE.txt README.md "$dir/"
+          zip -qr "$dir.zip" "$dir"
+          echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+
+  publish:
+    needs: [unix, windows, android, android-app, ios, wasm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

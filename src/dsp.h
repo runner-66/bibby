@@ -1,20 +1,21 @@
+/*
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 // Small numeric helpers shared by the engine's source files: per-bin math that vectorises,
 // the resampler's sinc table and the dot products the filters use.
-
-/*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
 
 #pragma once
 
@@ -56,6 +57,19 @@ inline double floorI(double y)
 
 // x wrapped to [-pi, pi)
 inline double wrapPhase(double x) { return x - kTwoPi * floorI(x * kInvTwoPi + 0.5); }
+
+// sin and cos for |x| <= pi in float, error under 6e-7. Four lanes on NEON and SSE where sinCos gets two.
+inline void sinCosF(float x, float &s, float &c)
+{
+    const float t = x * x;
+    s = x * (0.9999996039f +
+             t * (-0.1666655344f +
+                  t * (8.332407583e-3f + t * (-1.980873976e-4f + t * (2.699822465e-6f + t * -2.036621757e-8f)))));
+    c = 0.9999999891f +
+        t * (-0.4999998918f +
+             t * (4.166649019e-2f +
+                  t * (-1.388780782e-3f + t * (2.476996601e-5f + t * (-2.707977304e-7f + t * 1.724759613e-9f)))));
+}
 
 // sin and cos of any angle, error under 5e-9
 inline void sinCos(double th, double &s, double &c)

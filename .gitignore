@@ -10,3 +10,7 @@ __pycache__/
 .cache/
 compile_commands.json
 node_modules/
+.gradle/
+local.properties
+.cxx/
+test_real_audio/

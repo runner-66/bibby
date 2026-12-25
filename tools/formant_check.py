@@ -1,3 +1,17 @@
+# Copyright 2026 runner-66.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """
 Where does the formant stage put a vocal-like resonance?
 
@@ -10,19 +24,6 @@ of the harmonic envelope, and its ratio to 1 kHz is compared with the expected p
 Two more tables: the level of pure tones pitched with the hold on (a lone tone has no envelope
 to keep, so ideally it keeps its level), and the level of white noise in the top octave when the
 formants are moved down (the envelope must not end in a hard cut at the shifted Nyquist).
-
-Copyright 2026 runner-66.
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
 """
 import argparse
 import os

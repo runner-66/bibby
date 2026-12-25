@@ -1,20 +1,23 @@
+/*
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 // The vocoder core: configuration, geometry and windows, the analysis and synthesis units, the
 // scheduler that spreads them over process calls, and position control.
 
-/*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
+#include <atomic>
 
 #include "source.h"
 
@@ -22,6 +25,9 @@ namespace bibby {
 
 bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF, int dTol, int xf)
 {
+    // Successive engines take shares spread by the golden ratio, so any number of them stay apart
+    static std::atomic<uint32_t> engines{0};
+    creditStart = std::fmod(0.6180339887498949 * engines.fetch_add(1, std::memory_order_relaxed), 1.0);
     if (!f || channels < 1 || channels > 48 || !(inR >= 8000 && inR <= 384000) || !(outR >= 1000 && outR <= 768000))
         return false;
     // The resampler steps at most kMaxQ input samples per output sample either way.
@@ -88,6 +94,15 @@ bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double out
     feK = std::min(feM / 4, (int)std::floor(kLifter44k * inR / 44100.0));
     feK = std::max(feK, 2);
     feFft.init(feM);
+    feFftS.init(feM / 2);
+    feDSin.assign(feM / 2, 0.f);
+    feDCos.assign(feM / 2, 0.f);
+    for (int j = 0; j < feM / 2; j++) {
+        feDSin[j] = (float)std::sin(kPi * j / (feM / 2));
+        feDCos[j] = (float)std::cos(kPi * j / (feM / 2));
+    }
+    feDy.assign(feM / 2, 0.f);
+    feDT.assign(feM / 2 + 1, 0.f);
     feWin.resize(feM);
     for (int i = 0; i < feM; i++) feWin[i] = (float)std::sin(kPi * i / feM);
     feLift.assign(feK, 0.f);
@@ -107,9 +122,8 @@ bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double out
     feA.assign(feM / 2 + 1, 0.f);
     feS.assign(feM / 2 + 1, 0.f);
     feEnv.assign(feM / 2 + 1, 0.f);
-    feCr.assign(feM / 2 + 1, 0.f);
-    feCi.assign(feM / 2 + 1, 0.f);
-    feU.assign(feM, 0.f);
+    feCr.assign(feM / 4 + 1, 0.f);  // dct1's spectrum
+    feCi.assign(feM / 4 + 1, 0.f);
 
     hpCut = (int)std::floor(feM * kGrainFromHz / inR);
     hpRamp = std::min(hpCut, 8);  // bins of the short FFT, about 340 Hz
@@ -121,6 +135,8 @@ bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double out
     gFft.init(2 * gL);
     gA.assign(2 * gL, 0.f);
     gB.assign(2 * gL, 0.f);
+    gXs.assign(kGrainTile + kTaps, 0.f);
+    grains.assign(kMaxGrains);
     for (auto *vec : {&gAr, &gAi, &gBr, &gBi}) vec->assign(gL + 1, 0.f);
     gFade.resize(kFade + 1);
     for (int i = 0; i <= kFade; i++) gFade[i] = (float)std::pow(std::sin(kPi / 2 * i / kFade), 3);
@@ -307,12 +323,13 @@ void Source::rotate(int n, const float *__restrict base, float *__restrict phsOu
 {
     const double *__restrict th = rotTh.data();
     const float *__restrict g = rotG.data();
+    // The angle is wrapped in double (it grows large), its sin and cos taken in float
     for (int k = 0; k < n; k++) {
-        double sn = 0, cs = 0;
-        sinCos(th[k], sn, cs);
+        float sn = 0, cs = 0;
+        sinCosF((float)wrapPhase(th[k]), sn, cs);
         phsOut[k] = (float)wrapPhase(base[k] + th[k]);
-        rc[k] = (float)(cs * g[k]);
-        rs[k] = (float)(sn * g[k]);
+        rc[k] = cs * g[k];
+        rs[k] = sn * g[k];
     }
     if (thOut)
         for (int k = 0; k < n; k++) thOut[k] = (float)th[k];
@@ -334,6 +351,7 @@ void Source::transientParams(double &gain2, double &rampK) const
 
 void Source::prime()
 {
+    BIBBY_PROF(P_PRIME);
     feValid = false;
     // Fresh stream at E: frame 0 is centred on round(E), first half zeros.
     int64_t p0 = (int64_t)std::llround(E);
@@ -383,7 +401,7 @@ void Source::prime()
     for (size_t i = 0; i < hist.size(); i++) std::fill(hist[i].begin(), hist[i].end(), 0.f);
     onsetD = 0;
     pass = 0;
-    credit = 0;
+    credit = creditStart * unitsPerHop();
     std::fill(prevState.begin(), prevState.end(), 0);
     for (size_t c = 0; c < held.size(); c++) std::fill(held[c].begin(), held[c].end(), 0.f);
     for (size_t c = 0; c < lHeld.size(); c++) std::fill(lHeld[c].begin(), lHeld[c].end(), 0.f);
@@ -403,6 +421,7 @@ void Source::prime()
     // the prime frame is analysed now; BEGIN for frame 0 is already done
     unit = U_ANA;
     unitCh = 0;
+    rotStep = 0;
     frameAnalysed = false;
     olaGain = hsNom / sumProd;
 }
@@ -411,7 +430,7 @@ double Source::clampFactor(double rr) const { return std::clamp(rr, minStretch()
 
 void Source::unitBegin()
 {
-    double dist = 0;  // input distance from the previous virtual frame
+    BIBBY_PROF(P_BEGIN);
     double rNew = r;
     frameAnalysed = false;
     if (freeze && frameCount < 2) {
@@ -436,6 +455,7 @@ void Source::unitBegin()
         lastHs = N / 8;
         unit = U_ANA;
         unitCh = 0;
+        rotStep = 0;
         return;
     }
     if (freeze) {
@@ -443,7 +463,6 @@ void Source::unitBegin()
         if (pass != 0) aCur += dir * (Ha / (double)passes) * (passes - pass);
         pass = 0;
         passes = 1;
-        dist = 0;
         updateWindows(r, true);
         hsNom = N / 8.0;
         olaGain = hsNom / sumProd;
@@ -497,18 +516,31 @@ void Source::unitBegin()
         rFrame = rNew;
         chooseGeometry(r);
         updateWindows(r, false);
-        // ---- input ----
-        pullEngine(readPos, Ha);
-        readPos += dir * (int64_t)Ha;
-        for (int c = 0; c < C; c++) {
-            float *fr = frame[c].data();
-            std::memmove(fr, fr + Ha, sizeof(float) * (N - Ha));
-            std::memcpy(fr + N - Ha, pullBuf[c].data(), sizeof(float) * Ha);
-        }
-        dist = Ha / (double)passes;
-    } else {
-        dist = Ha / (double)passes;
+        // ---- input: pulled by the units that follow (U_PULL), which then finish this one ----
+        pullPos = readPos;
+        pullCount = Ha;
+        pullStage = 0;
+        unit = U_PULL;
+        return;
     }
+    beginFinish(Ha / (double)passes);
+}
+
+// The rest of unitBegin, once the hop's input is in pullBuf
+void Source::unitBeginPulled()
+{
+    BIBBY_PROF(P_BEGIN);
+    readPos += dir * (int64_t)Ha;
+    for (int c = 0; c < C; c++) {
+        float *fr = frame[c].data();
+        std::memmove(fr, fr + Ha, sizeof(float) * (N - Ha));
+        std::memcpy(fr + N - Ha, pullBuf[c].data(), sizeof(float) * Ha);
+    }
+    beginFinish(Ha / (double)passes);
+}
+
+void Source::beginFinish(double dist)
+{
     aCur += dir * dist;
     hsNom = dist * r;
     hsAcc += hsNom;
@@ -520,6 +552,7 @@ void Source::unitBegin()
     lastHs = Hs;
     unit = pass == 0 ? U_ANA : U_PHASE;
     unitCh = 0;
+    rotStep = 0;
 }
 
 void Source::advance(int Hs)
@@ -530,32 +563,62 @@ void Source::advance(int Hs)
 
 void Source::emitUpTo(int64_t upto)
 {
+    BIBBY_PROF(P_EMIT);
     lowFinalize(floorDiv(sCur, lD) - lS);
-    for (int64_t idx = emitted; idx < upto; idx++) {
-        int o = (int)(idx & olaMask);
-        float norm = 1.0f / std::max(olaW[o], kMinWeight);
-        const float hbNorm = 1.0f / std::max(hbW[o], kMinWeight);
-        const bool masked = lim.on() && lim.takeMask(o, norm);
-        olaW[o] = hbW[o] = 0.f;
-        for (int c = 0; c < C; c++) {
-            chTmp[c] = ola[c][o] * norm + hbOla[c][o] * hbNorm;
-            ola[c][o] = hbOla[c][o] = 0.f;
+    // In spans that wrap neither the OLA ring nor the FIFO, a channel at a time, so the loops vectorise.
+    // Per sample the arithmetic is the same as one sample at a time.
+    for (int64_t idx = emitted; idx < upto;) {
+        const int o0 = (int)(idx & olaMask);
+        const int64_t f0 = idx & fifoMask;
+        const int n =
+            (int)std::min<int64_t>({(int64_t)kLowBlk, upto - idx, (int64_t)olaMask + 1 - o0, fifoMask + 1 - f0});
+        lowInterpBlock(lFin, kLowRing - 1, idx, n);
+        float *norm = eNorm.data(), *hbNorm = eHbNorm.data();
+        for (int i = 0; i < n; i++) {
+            norm[i] = 1.0f / std::max(olaW[o0 + i], kMinWeight);
+            hbNorm[i] = 1.0f / std::max(hbW[o0 + i], kMinWeight);
+            olaW[o0 + i] = hbW[o0 + i] = 0.f;
         }
-        lowInterpAll(lFin, kLowRing - 1, idx, 1.f, chTmp.data());
-        inverseTransform(chTmp.data());
-        int64_t f = idx & fifoMask;
-        float pk = 0.f;
+        if (lim.on())
+            for (int i = 0; i < n; i++) eMasked[i] = lim.takeMask(o0 + i, norm[i]);
         for (int c = 0; c < C; c++) {
-            fifo[c][f] = chTmp[c];
-            pk = std::max(pk, std::fabs(chTmp[c]));
+            float *y = lBlk[c].data(), *w = ola[c].data() + o0, *h = hbOla[c].data() + o0;
+            for (int i = 0; i < n; i++) {
+                y[i] = (w[i] * norm[i] + h[i] * hbNorm[i]) + 1.f * y[i];
+                w[i] = h[i] = 0.f;
+            }
         }
-        if (lim.on()) lim.step(idx, pk, masked);
+        if (C == 2) {
+            float *m = lBlk[0].data(), *sd = lBlk[1].data();
+            for (int i = 0; i < n; i++) {
+                const float M = m[i], S = sd[i];
+                m[i] = (M + S) / 1.2f;
+                sd[i] = (M - S) / 0.8f;
+            }
+        } else {
+            for (int c = 0; c + 1 < C; c++) {
+                float *y = lBlk[c].data();
+                const float *y1 = lBlk[c + 1].data();
+                for (int i = 0; i < n; i++) y[i] = y[i] - y1[i];
+            }
+        }
+        float *pk = ePeak.data();
+        for (int i = 0; i < n; i++) pk[i] = 0.f;
+        for (int c = 0; c < C; c++) {
+            const float *y = lBlk[c].data();
+            std::memcpy(fifo[c].data() + f0, y, sizeof(float) * (size_t)n);
+            for (int i = 0; i < n; i++) pk[i] = std::max(pk[i], std::fabs(y[i]));
+        }
+        if (lim.on())
+            for (int i = 0; i < n; i++) lim.step(idx + i, pk[i], eMasked[i] != 0);
+        idx += n;
     }
     if (upto > emitted) emitted = upto;
 }
 
 void Source::unitAna(int c)
 {
+    BIBBY_PROF(P_ANA);
     const float *fr = frame[c].data();
     for (int i = 0; i < N; i++) tmp[(i + H2) & (N - 1)] = fr[i] * wa[i];
     fft.forward(tmp.data(), Xr[c].data(), Xi[c].data());
@@ -569,6 +632,7 @@ void Source::unitAna(int c)
 
 void Source::unitPolar()
 {
+    BIBBY_PROF(P_POLAR);
     frameAnalysed = true;
     const float *xr = Xr[0].data(), *xi = Xi[0].data();
     const double expect = kTwoPi * Ha / N;
@@ -589,6 +653,7 @@ void Source::unitPolar()
 
 void Source::unitPeaks()
 {
+    BIBBY_PROF(P_PEAKS);
     nPeaks = 0;
     if (bypassPeaks) {
         for (int k = 0; k < NB; k++) {
@@ -647,6 +712,7 @@ void Source::unitPeaks()
 
 void Source::unitTrans()
 {
+    BIBBY_PROF(P_TRANS);
     const int B = kRefN / 256;  // bins under 172 Hz form one region
     const bool first = frameCount == 0;
     // Transient regions: one per peak, plus one shared by the bins below B.
@@ -780,6 +846,7 @@ void Source::unitTrans()
 
 void Source::unitPhase()
 {
+    BIBBY_PROF(P_PHASE);
     const int Hs = lastHs;
     if (freeze) {
         for (int k = 0; k < NB; k++) {
@@ -826,8 +893,9 @@ void Source::unitPhase()
     rotate(NB, ph.data(), phs.data(), rotc.data(), rots.data(), mTh.data());
 }
 
-void Source::unitRotOla(int c)
+void Source::unitRot(int c)
 {
+    BIBBY_PROF(P_ROT);
     const float *xr = Xr[c].data(), *xi = Xi[c].data();
     float *yr = yBufR.data(), *yi = yBufI.data();
     // A state 1 bin plays the magnitude it had before the onset (held from its last state 0
@@ -858,7 +926,10 @@ void Source::unitRotOla(int c)
     if (bandOn)
         for (int k = bandBin; k < NB; k++)
             if (hbMask[k]) yr[k] = yi[k] = 0.f;
-    fft.inverse(yr, yi, tOut.data());
+    {
+        BIBBY_PROF(P_ROTFFT);
+        fft.inverse(yr, yi, tOut.data());
+    }
     float *o = ola[c].data();
     int64_t start = sCur - H2;
     for (int i = 0; i < N; i++) {
@@ -869,11 +940,32 @@ void Source::unitRotOla(int c)
         for (int i = 0; i < N; i++) olaW[(start + i) & olaMask] += prod[i];
         lim.addFrame(start, prod.data(), N);
     }
+}
+
+void Source::unitRotOla(int c)
+{
+    if (bandOn) grainsChannel(c);
+    unitRot(c);
     bandOla(c);
     lowSynth(c);
 }
 
 void Source::runUnit()
+{
+#ifdef BIBBY_PROFILE
+    const int idx = unitIndex();
+    const int64_t t0 = Profile::now();
+    runUnitBody();
+    const double ns = (double)(Profile::now() - t0);
+    prof.unitCount[idx]++;
+    prof.unitNs[idx] += ns;
+    prof.unitMax[idx] = std::max(prof.unitMax[idx], ns);
+#else
+    runUnitBody();
+#endif
+}
+
+void Source::runUnitBody()
 {
     if (resyncPending) {
         doResync();
@@ -884,7 +976,16 @@ void Source::runUnit()
         return;
     }
     switch (unit) {
-    case U_BEGIN: unitBegin(); break;
+    // Units that would cost next to nothing run on in the same unit, so the credit, which counts units, stays a
+    // fair measure of the work: begin with the first slice of its pull, phase with the band setup when crisp
+    // highs are off, a rotation with its grain band when the frame has no grains. The order is unchanged.
+    case U_BEGIN:
+        unitBegin();
+        if (unit == U_PULL && pullStep()) unitBeginPulled();
+        break;
+    case U_PULL:
+        if (pullStep()) unitBeginPulled();
+        break;
     case U_ANA:
         unitAna(unitCh);
         if (++unitCh >= C) {
@@ -912,6 +1013,12 @@ void Source::runUnit()
         unitPhase();
         lowRotations();
         unit = U_BAND;
+        if (crisp <= 0) {
+            bandPrepare();
+            bandMask();
+            unit = U_ROT;
+            unitCh = 0;
+        }
         break;
     case U_BAND:
         bandPrepare();
@@ -920,8 +1027,25 @@ void Source::runUnit()
         unitCh = 0;
         break;
     case U_ROT:
-        unitRotOla(unitCh);
-        if (++unitCh >= C) finishPass();
+        rotStep = rotStepNow();
+        if (rotStep == 0) {
+            grainsChannel(unitCh);
+            rotStep = 1;
+        } else if (rotStep == 1) {
+            unitRot(unitCh);
+            rotStep = 2;
+            if (!bandOn) {
+                bandOla(unitCh);
+                rotStep = 3;
+            }
+        } else if (rotStep == 2) {
+            bandOla(unitCh);
+            rotStep = 3;
+        } else {
+            lowSynth(unitCh);
+            rotStep = 0;
+            if (++unitCh >= C) finishPass();
+        }
         break;
     default: unit = U_BEGIN;
     }
@@ -930,6 +1054,7 @@ void Source::runUnit()
 void Source::finishPass()
 {
     unitCh = 0;
+    rotStep = 0;
     unit = U_BEGIN;
     if (frameAnalysed) {
         // end of analysis for this frame (also when freeze arrived mid-hop)
@@ -949,6 +1074,7 @@ void Source::finishPass()
 
 void Source::doResync()
 {
+    BIBBY_PROF(P_PRIME);
     resyncPending = false;
     resyncs++;
     resyncsThisCall++;
@@ -962,6 +1088,7 @@ void Source::doResync()
 
 double Source::process(float **out, int n)
 {
+    BIBBY_PROF(P_CALL);
     int done = 0;
     if (n <= 0) return E;
     resyncsThisCall = 0;

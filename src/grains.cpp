@@ -1,19 +1,20 @@
-// Grain path for the highs (bibby_set_crisp): pitch marks, grains, and the masked overlap-add.
-
 /*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Grain path for the highs (bibby_set_crisp): pitch marks, grains, and the masked overlap-add.
 
 #include "source.h"
 
@@ -21,6 +22,7 @@ namespace bibby {
 
 void Source::placeMarks()
 {
+    BIBBY_PROF(P_MARKS);
     const int L = gL;
     const double aN = dir * (aCur - (double)feOrigin);
     const int64_t start = std::max<int64_t>(hpFrom, (int64_t)std::floor(aN) - 3 * L);
@@ -98,8 +100,9 @@ int64_t Source::nearestMark(double p) const
 
 void Source::makeGrains(double upto)
 {
+    nGrains = 0;
     const double aN = dir * (aCur - (double)feOrigin);
-    while (gW < upto) {
+    while (gW < upto && nGrains < kMaxGrains) {
         // The frame's own position anchors the read point, so both bands stay together.
         const double P = aN + (double)(gW - sCur) / r;
         int64_t i = nearestMark(P);
@@ -123,41 +126,77 @@ void Source::makeGrains(double upto)
         // Output position t reads the source at t + d, through the resampler's sinc taps.
         const double d = m - S;
         const int64_t di = (int64_t)std::floor(d);
-        float w[kTaps];
+        // The grain is fixed here, once for every channel: where it sits, its fades and its 32 taps. Each channel
+        // then filters the same list (grainsChannel), so all channels get the same grains.
+        Grain &gr = grains[nGrains++];
         {
             const double sph = (d - di) * kSincPhases;
             const int p = std::min((int)sph, kSincPhases - 1);
             const float f = (float)(sph - p);
             const float *h = sinc->h + p * kTaps, *dd = sinc->d + p * kTaps;
-            for (int j = 0; j < kTaps; j++) w[j] = h[j] + f * dd[j];
+            for (int j = 0; j < kTaps; j++) gr.w[j] = h[j] + f * dd[j];
         }
-        const int64_t t0 = (int64_t)std::ceil(S - a), t1 = (int64_t)std::ceil(S), t2 = (int64_t)std::ceil(S + len);
-        for (int c = 0; c < C; c++) {
-            const float *x = hpFifo[c].data();
-            float *o = gOut[c].data();
-            auto val = [&](int64_t t) {
-                const int64_t b = t + di - (kTaps / 2 - 1);
-                float tmpv[kTaps];
-                const float *src = nullptr;
-                if (b >= hpFrom && (b & feMask) + kTaps <= feMask + 1) {
-                    src = x + (b & feMask);
-                } else {
-                    for (int j = 0; j < kTaps; j++) tmpv[j] = b + j >= hpFrom ? x[(b + j) & feMask] : 0.f;
-                    src = tmpv;
-                }
-                return dotTaps(w, src);
-            };
-            auto fade = [&](double u) { return gFade[std::clamp((int)std::lround(u * kFade), 0, kFade)]; };
-            for (int64_t t = t0; t < t1; t++) o[t & olaMask] += val(t) * fade((t - (S - a)) / a);
-            for (int64_t t = t1; t < t2; t++) o[t & olaMask] = val(t) * (1.f - fade((t - S) / len));
-        }
+        gr.di = di;
+        gr.S = S;
+        gr.a = a;
+        gr.len = len;
+        gr.t0 = (int64_t)std::ceil(S - a);
+        gr.t1 = (int64_t)std::ceil(S);
+        gr.t2 = (int64_t)std::ceil(S + len);
         gFadeIn = len;
         gW += len;
     }
 }
 
+// One channel through the grains makeGrains listed
+void Source::grainsChannel(int c)
+{
+    BIBBY_PROF(P_GRAINS);
+    auto fade = [&](double u) { return gFade[std::clamp((int)std::lround(u * kFade), 0, kFade)]; };
+    const float *x = hpFifo[c].data();
+    float *o = gOut[c].data();
+    for (int gi = 0; gi < nGrains; gi++) {
+        const Grain &gr = grains[gi];
+        const float *w = gr.w;
+        const double S = gr.S, a = gr.a, len = gr.len;
+        const int64_t di = gr.di, t0 = gr.t0, t1 = gr.t1, t2 = gr.t2;
+        // The grain is one fixed fractional delay over a run of samples: a 32-tap filter. It runs a tile of
+        // outputs at a time, tap by tap, which vectorises without a horizontal sum per sample. Each output keeps
+        // dotTaps' eight partial sums and their order, so the result is the same as a dotTaps per sample.
+        for (int64_t tb = t0; tb < t2; tb += kGrainTile) {
+            const int cnt = (int)std::min<int64_t>(kGrainTile, t2 - tb);
+            const int64_t b = tb + di - (kTaps / 2 - 1);
+            float *xs = gXs.data();
+            if (b >= hpFrom && (b & feMask) + cnt + kTaps <= feMask + 1) {
+                std::memcpy(xs, x + (b & feMask), sizeof(float) * (size_t)(cnt + kTaps));
+            } else {
+                for (int j = 0; j < cnt + kTaps; j++) xs[j] = b + j >= hpFrom ? x[(b + j) & feMask] : 0.f;
+            }
+            float s[8][kGrainTile];
+            for (int k = 0; k < 8; k++) {
+                const float wk = w[k];
+                for (int u = 0; u < cnt; u++) s[k][u] = 0.f + wk * xs[u + k];  // dotTaps starts from +0
+            }
+            for (int j = 8; j < kTaps; j += 8)
+                for (int k = 0; k < 8; k++) {
+                    const float wk = w[j + k];
+                    const float *xj = xs + j + k;
+                    for (int u = 0; u < cnt; u++) s[k][u] += wk * xj[u];
+                }
+            for (int u = 0; u < cnt; u++) {
+                const float sum =
+                    ((s[0][u] + s[4][u]) + (s[1][u] + s[5][u])) + ((s[2][u] + s[6][u]) + (s[3][u] + s[7][u]));
+                const int64_t t = tb + u;
+                if (t < t1) o[t & olaMask] += sum * fade((t - (S - a)) / a);
+                else o[t & olaMask] = sum * (1.f - fade((t - S) / len));
+            }
+        }
+    }
+}
+
 void Source::bandPrepare()
 {
+    BIBBY_PROF(P_BAND);
     bandWas = bandOn;
     bandOn = false;
     // Below full crisp the grains start higher, evenly in octaves from 1.5 kHz (amount 1)
@@ -188,6 +227,7 @@ void Source::bandPrepare()
 
 void Source::bandMask()
 {
+    BIBBY_PROF(P_BAND);
     std::fill(hbMask.begin(), hbMask.end(), 0);
     if (!bandOn) return;
     // When most bins take the grains, all do. Only the reference band counts, or at 96 kHz and
@@ -223,6 +263,7 @@ const float *Source::bandTaper(int P)
 
 void Source::bandOla(int c)
 {
+    BIBBY_PROF(P_BANDOLA);
     const int P = bandHop();
     const int64_t start = sCur - P;
     const float *win = bandTaper(P);

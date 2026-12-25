@@ -1,19 +1,20 @@
-// The C API (bibby.h): creating a source in one block of memory, and the calls that forward to it.
-
 /*
-/  Copyright 2026 runner-66.
-/  Licensed under the Apache License, Version 2.0 (the "License");
-/  you may not use this file except in compliance with the License.
-/  You may obtain a copy of the License at
-/  
-/  http://www.apache.org/licenses/LICENSE-2.0
-/  
-/  Unless required by applicable law or agreed to in writing, software
-/  distributed under the License is distributed on an "AS IS" BASIS,
-/  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-/  See the License for the specific language governing permissions and
-/  limitations under the License.
-*/
+ * Copyright 2026 runner-66.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// The C API (bibby.h): creating a source in one block of memory, and the calls that forward to it.
 
 #include "source.h"
 
@@ -157,5 +158,35 @@ void bibby_get_stats(const bibby_source *s, bibby_stats *o)
     const size_t n = o->struct_size > 0 ? std::min((size_t)o->struct_size, sizeof t) : sizeof t;
     std::memcpy(o, &t, n);
 }
+
+#ifdef BIBBY_PROFILE
+// Not part of the public header: nanoseconds per stage since the last reset, in the order of bibby::ProfSlot.
+// Returns the number of stages.
+BIBBY_API int bibby_profile_read(bibby_source *s, double *out, int n, int reset)
+{
+    if (!s) return 0;
+    double *ns = s->s.prof.ns;
+    for (int i = 0; i < n && i < bibby::P_SLOTS; i++) out[i] = ns[i];
+    if (reset)
+        for (int i = 0; i < bibby::P_SLOTS; i++) ns[i] = 0;
+    return bibby::P_SLOTS;
+}
+
+// Per scheduler unit, three numbers each: runs, total ns and slowest ns, since the last reset. Returns the units.
+BIBBY_API int bibby_profile_units(bibby_source *s, double *out, int n, int reset)
+{
+    if (!s) return 0;
+    bibby::Profile &p = s->s.prof;
+    for (int i = 0; i < bibby::Profile::kUnits; i++) {
+        if (3 * i + 2 < n) {
+            out[3 * i] = (double)p.unitCount[i];
+            out[3 * i + 1] = p.unitNs[i];
+            out[3 * i + 2] = p.unitMax[i];
+        }
+        if (reset) p.unitCount[i] = 0, p.unitNs[i] = p.unitMax[i] = 0;
+    }
+    return bibby::Profile::kUnits;
+}
+#endif
 
 }  // extern "C"
