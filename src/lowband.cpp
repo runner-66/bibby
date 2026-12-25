@@ -176,8 +176,8 @@ void Source::lowDecimateOne()
     if (p0 >= 0 && (p0 & feMask) + lT <= feMask + 1) {
         int c = 0;
         for (; c + 1 < C; c += 2)
-            dotPair(lH.data(), feFifo[c].data() + (p0 & feMask), feFifo[c + 1].data() + (p0 & feMask), lT,
-                    lDec[c][o], lDec[c + 1][o]);
+            dotPair(lH.data(), feFifo[c].data() + (p0 & feMask), feFifo[c + 1].data() + (p0 & feMask), lT, lDec[c][o],
+                    lDec[c + 1][o]);
         if (c < C) lDec[c][o] = dotN(lH.data(), feFifo[c].data() + (p0 & feMask), lT);
     } else {
         for (int c = 0; c < C; c++) {
