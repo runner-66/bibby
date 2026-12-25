@@ -45,11 +45,11 @@ def main():
     args = parser.parse_args()
 
     # Only these files are served
-    files = {f"/{name}": WEB / name for name in ("index.html", "app.js", "worklet.js", "style.css")}
+    files = {f"/{name}": WEB / name for name in ("index.html", "app.js", "bibby.js", "bibby-processor.js", "style.css")}
     files["/"] = WEB / "index.html"
-    files["/bibby_web.wasm"] = args.build.resolve() / "bibby_web.wasm"
-    if not files["/bibby_web.wasm"].is_file():
-        parser.exit(1, f"{files['/bibby_web.wasm']} not found. Build it first, see README.md.\n")
+    files["/bibby_worklet.wasm"] = args.build.resolve() / "bibby_worklet.wasm"
+    if not files["/bibby_worklet.wasm"].is_file():
+        parser.exit(1, f"{files['/bibby_worklet.wasm']} not found. Build it first, see README.md.\n")
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):

@@ -18,9 +18,14 @@ bibby_process(s, out, frames);
 ## Memory
 
 One source is one block, allocated in `bibby_create` and freed in `bibby_destroy`. `bibby_memory_size`
-gives its size without creating it. The wasm build has a fixed 32 MB heap (`-sINITIAL_MEMORY` in
-`CMakeLists.txt`), which holds about 15 stereo sources at 44.1 kHz. Raise it if a page runs more.
-`bibby_create` returns NULL when the memory is not there. Create sources outside the audio callback.
+gives its size without creating it. The wasm modules have a fixed 32 MB heap (`BIBBY_WASM_MEMORY` in
+`CMakeLists.txt`, `-DBIBBY_WASM_MEMORY=<bytes>` to change it), which holds about 15 stereo sources at 44.1 kHz.
+Each AudioWorklet node gets a heap of its own. `bibby_create` returns NULL when the memory is not there. Create
+sources outside the audio callback.
+
+Creating a source takes milliseconds (15 to 25 ms in wasm), longer than an audio block. To put a different track
+on a deck, keep the source and call `bibby_seek_cut`: it restarts the stream with no crossfade from the old track,
+and costs nothing. The web processor does this for any track with the channels and rate of the one before.
 
 ## Block sizes and rates
 

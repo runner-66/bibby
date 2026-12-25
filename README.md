@@ -40,7 +40,8 @@ python3 web/serve.py
 
 Then open http://localhost:8000 and load an audio file. You can change the settings while it plays
 and drag either waveform to scrub. Ctrl and scroll over the close-up zooms it. The file is not uploaded anywhere. The page is in `web/`, and its
-module is `bibby_web.wasm`: the engine plus `web/host.cpp`.
+module is `bibby_worklet.wasm`: the engine plus `web/host.cpp`. The page runs it through `web/bibby.js` and
+`web/bibby-processor.js`, the same files the npm package ships (see [Using it in a web page](#using-it-in-a-web-page)).
 
 After building, test the page and its audio output with:
 
@@ -49,6 +50,14 @@ npm ci --prefix web
 (cd web && npx playwright install chromium)
 npm test --prefix web
 ```
+
+## Using it in a web page
+
+`web/bibby-processor.js` runs the engine as an AudioWorklet processor, and `web/bibby.js` is its main-thread side.
+Together with `bibby_worklet.wasm` they make the npm package, which `node web/pack.mjs` stages in `build-npm/`. A
+track stays in JavaScript memory and is read through the module's `env.fill` import, so its length is not limited
+by the fixed wasm heap. The package README (`web/package/README.md`) shows the API. Hosts that need more than the
+processor offers talk to `bibby_worklet.wasm` directly; `web/host.cpp` lists what it exports.
 
 ## Documentation
 
@@ -69,7 +78,8 @@ Each [release](../../releases) has prebuilt binaries. Every archive holds `bibby
 | `bibby-<version>-windows-x64.zip`, `-windows-arm64` | `bibby_run.exe` (no Visual C++ runtime needed), `bibby_static.lib`, `bibby.dll` with its import library `bibby.lib` |
 | `bibby-<version>-android.zip` | `libbibby.so`, `libbibby.a` and `bibby_run` (for `adb shell`) per ABI, API 26 and up |
 | `bibby-<version>-ios.zip` | `Bibby.xcframework`: the static library for devices and the simulator, iOS 13 and up |
-| `bibby-<version>-wasm.zip` | `bibby_wasm.wasm`, the engine with its C API exported, for an AudioWorklet |
+| `bibby-<version>-wasm.zip` | `bibby_worklet.wasm` with `bibby-processor.js` and `bibby.js`, for an AudioWorklet; `bibby_wasm.wasm`, the bare C API |
+| `bibby-<version>.tgz` | the npm package (`npm install <url of this file>`) |
 | `bibby-bench-<version>.apk` | the Android app below |
 
 To make one, set the version in `CMakeLists.txt` (`project(bibby VERSION x.y.z)`), commit, and push a tag
@@ -96,7 +106,8 @@ cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=ar
 
 # Web (needs Emscripten)
 emcmake cmake -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
-ninja -C build-wasm   # -> bibby_wasm.wasm, C exports for an AudioWorklet
+ninja -C build-wasm   # -> bibby_worklet.wasm for an AudioWorklet, bibby_wasm.wasm with the bare C API
+node web/pack.mjs     # -> build-npm/, the npm package
 ```
 
 Build options:

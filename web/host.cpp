@@ -22,23 +22,25 @@
  * SOFTWARE.
  */
 
-// The web demo's side of the C API: it owns the output buffers and hands the input callback to JavaScript.
+// The C side of the AudioWorklet host (web/bibby-processor.js), built into bibby_worklet.wasm. It owns the output
+// buffers and hands the input callback to JavaScript.
 
 #include <cstdint>
 
 #include "bibby.h"
 
-// Implemented in worklet.js. The track stays in JavaScript memory, so its length is not limited by the wasm heap.
-// The position is a double because that crosses into JavaScript as a plain number.
+// Implemented in bibby-processor.js. The track stays in JavaScript memory, so its length is not limited by the wasm
+// heap. The position is a double because that crosses into JavaScript as a plain number.
 extern "C" __attribute__((import_module("env"), import_name("fill"))) void js_fill(double pos, int frames,
                                                                                    float **chans);
 
 namespace {
 
-constexpr int kChannels = 2;
+constexpr int kMaxChannels = 8;
 constexpr int kBlock = 1024;
-float buffers[kChannels][kBlock];
-float *outputs[kChannels] = {buffers[0], buffers[1]};
+float buffers[kMaxChannels][kBlock];
+float *outputs[kMaxChannels] = {buffers[0], buffers[1], buffers[2], buffers[3],
+                                buffers[4], buffers[5], buffers[6], buffers[7]};
 
 void fill(void *, int64_t pos, int frames, float **chans) { js_fill((double)pos, frames, chans); }
 
@@ -46,23 +48,35 @@ void fill(void *, int64_t pos, int frames, float **chans) { js_fill((double)pos,
 
 extern "C" {
 
-bibby_source *web_create(int channels, double rate, int xfade)
+// NULL when channels is outside 1..web_max_channels() or the heap has no room for the source
+bibby_source *web_create(int channels, double in_rate, double out_rate, int xfade)
 {
-    if (channels < 1 || channels > kChannels) return nullptr;
-    return bibby_create(fill, nullptr, channels, rate, rate, 0.1f, 0, xfade);
+    if (channels < 1 || channels > kMaxChannels) return nullptr;
+    return bibby_create(fill, nullptr, channels, in_rate, out_rate, 0.1f, 0, xfade);
 }
+
+int web_max_channels() { return kMaxChannels; }
+
+// The most frames one web_process call renders
+int web_block_size() { return kBlock; }
 
 float *web_output(int channel) { return outputs[channel]; }
 
 double web_process(bibby_source *s, int frames) { return bibby_process(s, outputs, frames < kBlock ? frames : kBlock); }
 
-// 0: resyncs, 1: stalls
+// 0: resyncs, 1: stalls, 2: fill calls, 3: analysis frames since the last seek
 double web_stat(const bibby_source *s, int which)
 {
     bibby_stats stats;
     stats.struct_size = (int)sizeof stats;
     bibby_get_stats(s, &stats);
-    return (double)(which == 0 ? stats.resyncs : stats.stalls);
+    switch (which) {
+    case 0: return (double)stats.resyncs;
+    case 1: return (double)stats.stalls;
+    case 2: return (double)stats.pulls;
+    case 3: return (double)stats.frames;
+    default: return 0;
+    }
 }
 
 }  // extern "C"

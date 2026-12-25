@@ -24,6 +24,8 @@
 
 // The demo page: loads a file, talks to the worklet and draws the waveforms.
 
+import { compileBibby, createBibbyNode } from "./bibby.js";
+
 const $ = (id) => document.getElementById(id);
 const ZOOM_MIN = 0.05; // seconds across the close-up view
 const ZOOM_MAX = 60;
@@ -41,7 +43,7 @@ const format = {
 
 let context = null;
 let node = null;
-let wasm = null;
+let wasm = null; // the compiled engine, kept for a new audio context
 let track = null; // the decoded file, kept so that a new audio context can be given it again
 let audioTask = Promise.resolve();
 let peaks = null;
@@ -71,18 +73,14 @@ function latencyHint() {
 async function startAudio(sampleRate) {
   if (context) return;
   if (!wasm) {
-    const response = await fetch("bibby_web.wasm");
-    if (!response.ok) throw new Error("bibby_web.wasm is missing. Build it first, see README.md.");
-    wasm = await response.arrayBuffer();
+    const response = await fetch("bibby_worklet.wasm");
+    if (!response.ok) throw new Error("bibby_worklet.wasm is missing. Build it first, see README.md.");
+    wasm = await compileBibby(response);
   }
   const created = new AudioContext({ latencyHint: latencyHint(), sampleRate });
-  await created.audioWorklet.addModule("worklet.js");
-  node = new AudioWorkletNode(created, "bibby", {
-    numberOfInputs: 0,
-    outputChannelCount: [2],
-    processorOptions: { wasm },
-  });
-  node.port.onmessage = (event) => onMessage(event.data);
+  node = await createBibbyNode(created, { module: wasm, processorUrl: "bibby-processor.js" });
+  node.addEventListener("state", onState);
+  node.addEventListener("error", (event) => showStatus(event.detail.message));
   node.onprocessorerror = () => showStatus("The audio engine stopped. Reload the page.");
   node.connect(created.destination);
   context = created;
@@ -93,7 +91,13 @@ async function startAudio(sampleRate) {
 function sendTrack(start = 0) {
   const copies = [];
   for (let c = 0; c < Math.min(track.numberOfChannels, 2); c++) copies.push(track.getChannelData(c).slice());
-  send({ type: "load", channels: copies, position: start }, copies.map((c) => c.buffer));
+  const loading = node;
+  node
+    .load(copies, { rate: track.sampleRate, position: start })
+    .then((loaded) => {
+      if (node === loading) $("fft").textContent = loaded.fftSize;
+    })
+    .catch((error) => showStatus(error.message));
   updateControls();
 }
 
@@ -101,7 +105,7 @@ function sendTrack(start = 0) {
 async function replaceAudio() {
   if (!context && !track) return;
   const resume = { position, playing, sampleRate: track?.sampleRate ?? context.sampleRate };
-  if (node) node.port.onmessage = null;
+  node?.removeEventListener("state", onState);
   reports.length = 0;
   await context?.close();
   context = node = null;
@@ -170,18 +174,12 @@ function openFile(file) {
   queueAudio(() => loadFile(file, load));
 }
 
-function onMessage(message) {
-  if (message.type === "state") {
-    position = message.position;
-    playing = message.playing;
-    reports.push({ time: message.time, position: message.position });
-    if (reports.length > 64) reports.shift();
-    showMeters(message);
-  } else if (message.type === "ready") {
-    $("fft").textContent = message.fftSize;
-  } else if (message.type === "error") {
-    showStatus(message.message);
-  }
+function onState({ detail: state }) {
+  position = state.position;
+  playing = state.playing;
+  reports.push({ time: state.time, position: state.position });
+  if (reports.length > 64) reports.shift();
+  showMeters(state);
 }
 
 let peakHeld = 0;

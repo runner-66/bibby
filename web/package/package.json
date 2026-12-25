@@ -1,0 +1,17 @@
+{
+  "name": "bibby",
+  "version": "0.0.0",
+  "description": "Real-time time-stretch, pitch-shift and formant engine for the Web Audio API: an AudioWorklet processor and its wasm module",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/runner-66/bibby.git" },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": { "types": "./bibby.d.ts", "default": "./bibby.js" },
+    "./processor": "./bibby-processor.js",
+    "./wasm": "./bibby_worklet.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": ["bibby.js", "bibby.d.ts", "bibby-processor.js", "bibby_worklet.wasm", "LICENSE.txt", "README.md"],
+  "keywords": ["audio", "time-stretch", "pitch-shift", "audioworklet", "wasm", "scrub"]
+}

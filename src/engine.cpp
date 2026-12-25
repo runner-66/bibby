@@ -211,12 +211,12 @@ void Source::setRatios(double tr, double p, double formant)
     cutBin = q > 1.0 ? (int)std::floor((NB - 1) / q) : NB - 1;
 }
 
-void Source::seek(double pos)
+void Source::seek(double pos, bool crossfade)
 {
     if (!std::isfinite(pos)) return;
     pos = std::clamp(pos, -kMaxPos, kMaxPos);
-    // Keep the old stream's unread output for the crossfade.
-    captureTail(xfade);
+    // Keep the old stream's unread output for the crossfade, or drop any crossfade still pending.
+    captureTail(crossfade ? xfade : 0);
     E = eBase = pos;
     oNow = oBase = 0;
     primed = false;

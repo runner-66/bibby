@@ -156,6 +156,10 @@ BIBBY_API double bibby_get_position(const bibby_source *s);
 /* Restart the stream at an input position. The next bibby_process call primes the engine. */
 BIBBY_API void bibby_seek(bibby_source *s, double pos);
 
+/* bibby_seek with no crossfade from the old stream, whatever xfade the source was made with. For a host that loads a
+   different track into the same source: creating a source costs milliseconds, a cut costs nothing. */
+BIBBY_API void bibby_seek_cut(bibby_source *s, double pos);
+
 /* Processing latency in output samples: (N/2)/pitch at equal rates.
    Bibby compensates it internally, this is informational for live-input use. */
 BIBBY_API int bibby_latency(const bibby_source *s);

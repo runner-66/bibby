@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 cmake_minimum_required(VERSION 3.16)
-project(bibby VERSION 0.1.0 LANGUAGES CXX)
+project(bibby VERSION 0.2.0 LANGUAGES CXX)
 
 # One source tree for every target:
 #   desktop:  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -134,25 +134,29 @@ if(BIBBY_TOOLS AND NOT IOS AND NOT EMSCRIPTEN)
 endif()
 
 if(EMSCRIPTEN)
-  # Plain wasm module for an AudioWorklet: C exports, no JS runtime in the audio thread.
-  add_executable(bibby_wasm ${BIBBY_SOURCES})
-  target_include_directories(bibby_wasm PRIVATE include)
-  target_compile_options(bibby_wasm PRIVATE -msimd128 -fno-exceptions -fno-rtti ${BIBBY_MATH_FLAGS})
-  bibby_flags(bibby_wasm)
-  set_target_properties(bibby_wasm PROPERTIES SUFFIX ".wasm")
-  target_link_options(bibby_wasm PRIVATE --no-entry -sSTANDALONE_WASM -sALLOW_MEMORY_GROWTH=0
-    -sINITIAL_MEMORY=33554432
-    "-sEXPORTED_FUNCTIONS=[_bibby_create,_bibby_destroy,_bibby_set_ratios,_bibby_process,_bibby_get_position,_bibby_seek,_bibby_latency,_bibby_set_deck,_bibby_set_crisp,_bibby_fft_size,_bibby_get_stats,_malloc,_free]")
+  # Fixed wasm heap, in bytes. One stereo source at 44.1 kHz takes 1.9 MB (bibby_memory_size), at 96 kHz 3.6 MB.
+  set(BIBBY_WASM_MEMORY 33554432 CACHE STRING "Fixed heap size of the wasm modules, in bytes")
+  set(BIBBY_WASM_API _bibby_create,_bibby_destroy,_bibby_memory_size,_bibby_set_ratios,_bibby_set_deck,_bibby_set_crisp,_bibby_set_limiter,_bibby_process,_bibby_get_position,_bibby_seek,_bibby_seek_cut,_bibby_latency,_bibby_fft_size,_bibby_get_stats)
 
-  # The module behind the browser demo in web/. Same engine and flags, plus web/host.cpp.
-  add_executable(bibby_web ${BIBBY_SOURCES} web/host.cpp)
-  target_include_directories(bibby_web PRIVATE include)
-  target_compile_options(bibby_web PRIVATE -msimd128 -fno-exceptions -fno-rtti ${BIBBY_MATH_FLAGS})
-  bibby_flags(bibby_web)
-  set_target_properties(bibby_web PROPERTIES SUFFIX ".wasm")
-  target_link_options(bibby_web PRIVATE --no-entry -sSTANDALONE_WASM -sALLOW_MEMORY_GROWTH=0
-    -sINITIAL_MEMORY=33554432
-    "-sEXPORTED_FUNCTIONS=[_web_create,_web_output,_web_process,_web_stat,_bibby_destroy,_bibby_set_deck,_bibby_set_crisp,_bibby_set_limiter,_bibby_seek,_bibby_get_position,_bibby_latency,_bibby_fft_size]")
+  # The engine with its C API and nothing else. The host supplies a fill function pointer from inside the module, so
+  # the input has to live in the wasm heap: fine for short clips, not for a song. For an AudioWorklet that plays
+  # tracks, use bibby_worklet.
+  add_executable(bibby_wasm ${BIBBY_SOURCES})
+  # The AudioWorklet module: the engine plus web/host.cpp, whose input comes from JavaScript through the imported
+  # env.fill, so the track stays in JavaScript memory. web/bibby-processor.js runs it; the browser demo and the npm
+  # package use it.
+  add_executable(bibby_worklet ${BIBBY_SOURCES} web/host.cpp)
+  target_link_options(bibby_wasm PRIVATE "-sEXPORTED_FUNCTIONS=[${BIBBY_WASM_API},_malloc,_free]")
+  target_link_options(bibby_worklet PRIVATE
+    "-sEXPORTED_FUNCTIONS=[${BIBBY_WASM_API},_web_create,_web_max_channels,_web_block_size,_web_output,_web_process,_web_stat]")
+  foreach(t bibby_wasm bibby_worklet)
+    target_include_directories(${t} PRIVATE include)
+    target_compile_options(${t} PRIVATE -msimd128 -fno-exceptions -fno-rtti ${BIBBY_MATH_FLAGS})
+    bibby_flags(${t})
+    set_target_properties(${t} PROPERTIES SUFFIX ".wasm")
+    target_link_options(${t} PRIVATE --no-entry -sSTANDALONE_WASM -sALLOW_MEMORY_GROWTH=0
+      -sINITIAL_MEMORY=${BIBBY_WASM_MEMORY})
+  endforeach()
 endif()
 
 if(BIBBY_INSTALL)

@@ -337,6 +337,31 @@ static void testReverse()
     bibby_destroy(s);
 }
 
+// A host that loads a new track into the same source cuts to it: no crossfade from the old one
+static void testSeekCut()
+{
+    for (int cut = 0; cut < 2; cut++) {
+        Input in = sine(1, 2.0, 440);
+        bibby_source *s = bibby_create(fillCb, &in, 1, 44100, 44100, 0.1f, 0, 512);
+        bibby_set_ratios(s, 1.0, 1.0, 1.0);
+        bibby_seek(s, 0);
+        std::vector<float> out(512);
+        float *p = out.data();
+        for (int i = 0; i < 20; i++) bibby_process(s, &p, 512);
+        for (auto &x : in.ch[0]) x = 0;  // the new track is silence
+        if (cut) bibby_seek_cut(s, 0);
+        else bibby_seek(s, 0);
+        double peak = 0;
+        for (int i = 0; i < 4; i++) {
+            bibby_process(s, &p, 512);
+            for (float x : out) peak = std::max(peak, (double)std::fabs(x));
+        }
+        if (cut) CHECK(peak == 0, "seek_cut: the old track is still heard (peak %g)", peak);
+        else CHECK(peak > 0.1, "seek: no crossfade from the old track (peak %g)", peak);
+        bibby_destroy(s);
+    }
+}
+
 static void testTiming()
 {
     // A click at 1.0 s must come out at stretch seconds, within a few samples.
@@ -1368,6 +1393,7 @@ int main()
     testLimiter();
     testFreeze();
     testReverse();
+    testSeekCut();
     testTiming();
     testChannels();
     testDeterminism();

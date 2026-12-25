@@ -5,7 +5,7 @@
 #
 # A tag with a suffix (v0.2.0-rc1) makes a pre-release. The release is a draft until every job has uploaded its
 # files, so a failed build leaves a draft to delete, never a release with files missing. The web demo is not part
-# of a release (it is on GitHub Pages, see ci.yml); the wasm engine module is.
+# of a release (it is on GitHub Pages, see ci.yml); the wasm modules and the npm package tarball are.
 #
 # The demo APK is signed with the keystore in the repository secrets ANDROID_KEYSTORE_BASE64 (the .jks file,
 # base64), ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD. Without them it gets a debug key
@@ -227,11 +227,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
 
-  # The engine as a plain wasm module with C exports (bibby_wasm.wasm), for an AudioWorklet. Not the demo.
+  # The wasm modules: bibby_worklet.wasm (engine + web host, for an AudioWorklet playing tracks from JavaScript memory)
+  # and bibby_wasm.wasm (the bare C API). Also the npm package as a tarball, for installing from the release.
   wasm:
     needs: create
     permissions:
       contents: write
+      id-token: write # npm provenance
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.3
@@ -245,18 +247,33 @@ jobs:
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           emcmake cmake -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
-          ninja -C build-wasm bibby_wasm
+          ninja -C build-wasm bibby_wasm bibby_worklet
           dir="bibby-${GITHUB_REF_NAME#v}-wasm"
           mkdir -p "$dir/include"
-          cp build-wasm/bibby_wasm.wasm "$dir/"
+          cp build-wasm/bibby_wasm.wasm build-wasm/bibby_worklet.wasm web/bibby.js web/bibby.d.ts web/bibby-processor.js "$dir/"
           cp include/bibby.h "$dir/include/"
           cp LICENSE.txt README.md "$dir/"
           zip -qr "$dir.zip" "$dir"
           echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
+      - name: Pack the npm package
+        run: |
+          node web/pack.mjs build-npm
+          echo "TARBALL=$(npm pack ./build-npm --silent)" >> "$GITHUB_ENV"
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" "$TARBALL" --repo "$GITHUB_REPOSITORY" --clobber
+      # Off until the repository variable NPM_PUBLISH is "true" and the secret NPM_TOKEN is set. A tag with a suffix
+      # publishes under the "next" dist-tag.
+      - name: Publish to npm
+        if: vars.NPM_PUBLISH == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > "$RUNNER_TEMP/.npmrc"
+          tag=latest
+          case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
+          npm publish ./build-npm --access public --provenance --tag "$tag" --userconfig "$RUNNER_TEMP/.npmrc"
 
   publish:
     needs: [unix, windows, android, android-app, ios, wasm]

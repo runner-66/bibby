@@ -25,7 +25,7 @@
 // Native side of the Bibby test app.
 //
 // Live: up to kDecks decks, each with its own decoded track, mixed in one AAudio callback. Each deck does what
-// web/worklet.js does for the browser demo (scrub, loop, gate). A deck can also run hidden copies of its engine,
+// web/bibby-processor.js does for the browser demo (scrub, loop, gate). A deck can also run hidden copies of its engine,
 // so a phone can be loaded the way a DJ app with stems would load it.
 //
 // Bench: the same engines offline on the calling thread, as fast as they go or paced like an audio callback, on

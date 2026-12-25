@@ -439,7 +439,7 @@ struct Source {
     // ===================================================================================
     void setRatios(double tr, double p, double formant = 1.0);
 
-    void seek(double pos);
+    void seek(double pos, bool crossfade = true);
 
     // Copy what the old stream would have played next, for a crossfade into the new one.
     void captureTail(int fade);

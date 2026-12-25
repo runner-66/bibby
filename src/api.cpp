@@ -144,6 +144,10 @@ void bibby_seek(bibby_source *s, double pos)
 {
     if (s) s->s.seek(pos);
 }
+void bibby_seek_cut(bibby_source *s, double pos)
+{
+    if (s) s->s.seek(pos, false);
+}
 int bibby_latency(const bibby_source *s) { return s ? s->s.latency() : 0; }
 int bibby_fft_size(const bibby_source *s) { return s ? s->s.N : 0; }
 

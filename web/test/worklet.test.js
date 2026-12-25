@@ -22,7 +22,7 @@
  * SOFTWARE.
  */
 
-// Runs worklet.js and bibby_web.wasm in Node and measures the audio that comes out.
+// Runs bibby-processor.js and bibby_worklet.wasm in Node and measures the audio that comes out.
 // BIBBY_WASM overrides where the module is.
 
 import assert from "node:assert/strict";
@@ -32,7 +32,7 @@ import { runInThisContext } from "node:vm";
 
 const RATE = 44100;
 const START = 8 * RATE;
-const wasm = readFileSync(process.env.BIBBY_WASM ?? new URL("../../build-wasm/bibby_web.wasm", import.meta.url));
+const wasm = readFileSync(process.env.BIBBY_WASM ?? new URL("../../build-wasm/bibby_worklet.wasm", import.meta.url));
 
 // The few things an AudioWorkletGlobalScope provides
 let Processor;
@@ -40,33 +40,60 @@ Object.assign(globalThis, {
   sampleRate: RATE,
   currentTime: 0,
   AudioWorkletProcessor: class {
-    port = { postMessage: () => {} };
+    // What the processor posted, copied because it reuses its state message
+    messages = [];
+    port = { postMessage: (message) => this.messages.push(structuredClone(message)) };
   },
   registerProcessor: (name, processor) => (Processor = processor),
 });
-runInThisContext(readFileSync(new URL("../worklet.js", import.meta.url), "utf8"));
+runInThisContext(readFileSync(new URL("../bibby-processor.js", import.meta.url), "utf8"));
 
-const tone = () => Float32Array.from({ length: 20 * RATE }, (_, i) => 0.5 * Math.sin((2 * Math.PI * 440 * i) / RATE));
+const tone = (rate = RATE) => Float32Array.from({ length: 20 * rate }, (_, i) => 0.5 * Math.sin((2 * Math.PI * 440 * i) / rate));
 
-function start(settings = {}, channels = 2) {
-  const processor = new Processor({ processorOptions: { wasm } });
+function create(processorOptions = { wasm }) {
+  const processor = new Processor({ processorOptions });
   const send = (message) => processor.port.onmessage({ data: message });
-  send({ type: "load", channels: Array.from({ length: channels }, tone) });
-  send({ type: "settings", settings: { gain: 1, ...settings } });
-  send({ type: "seek", position: START });
   return { processor, send };
 }
 
-function render(processor, seconds) {
-  const out = [];
-  const block = [new Float32Array(128), new Float32Array(128)];
+function start(settings = {}, channels = 2, { rate = RATE, processorOptions } = {}) {
+  const { processor, send } = create(processorOptions);
+  send({ type: "load", channels: Array.from({ length: channels }, () => tone(rate)), rate });
+  send({ type: "settings", settings: { gain: 1, ...settings } });
+  send({ type: "seek", position: (START / RATE) * rate });
+  return { processor, send };
+}
+
+// Renders like the audio thread, moving currentTime on by a quantum each time. Returns the first output channel,
+// or every channel with `all`.
+function render(processor, seconds, { all = false, outputs = 2 } = {}) {
+  const out = Array.from({ length: outputs }, () => []);
+  const block = Array.from({ length: outputs }, () => new Float32Array(128));
   for (let n = 0; n < (seconds * RATE) / 128; n++) {
     for (const channel of block) channel.fill(0);
     processor.process([], [block]);
-    out.push(...block[0]);
+    globalThis.currentTime += 128 / RATE;
+    block.forEach((channel, c) => out[c].push(...channel));
   }
-  return out;
+  return all ? out : out[0];
 }
+
+// Counts the sources the processor makes. The allocator hands a freed block straight back, so a pointer that stays
+// the same proves nothing.
+function countCreates(processor) {
+  const counter = { creates: 0 };
+  const create = processor.wasm.web_create;
+  processor.wasm = {
+    ...processor.wasm,
+    web_create: (...args) => {
+      counter.creates++;
+      return create(...args);
+    },
+  };
+  return counter;
+}
+
+const sent = (processor, type) => processor.messages.filter((message) => message.type === type);
 
 // Frequency from rising zero crossings, and RMS, over the second half
 function measure(samples) {
@@ -185,4 +212,103 @@ test("letting go while paused goes quiet", () => {
   send({ type: "scrub", position: null });
   render(processor, 0.05);
   assert.ok(render(processor, 0.1).every((v) => v === 0));
+});
+
+test("takes a compiled module instead of bytes", () => {
+  const { processor, send } = start({}, 2, { processorOptions: { module: new WebAssembly.Module(wasm) } });
+  send({ type: "play" });
+  near(measure(render(processor, 1)).hz, 440, 1);
+});
+
+test("warms up over the first quanta, and a load cuts it short at once", () => {
+  const idle = create();
+  render(idle.processor, 0.1);
+  assert.deepEqual(sent(idle.processor, "warm"), [{ type: "warm", finished: true }]);
+
+  const busy = create();
+  busy.send({ type: "load", channels: [tone()], id: 1 });
+  assert.deepEqual(
+    busy.processor.messages.map((message) => message.type),
+    ["warm", "ready"],
+  );
+  assert.equal(sent(busy.processor, "warm")[0].finished, false);
+  assert.equal(sent(busy.processor, "ready")[0].id, 1);
+});
+
+test("a track at another rate keeps its pitch and its own clock", () => {
+  const half = RATE / 2;
+  const { processor, send } = start({}, 2, { rate: half });
+  const from = processor.position;
+  send({ type: "play" });
+  near(measure(render(processor, 2)).hz, 440, 1);
+  near((processor.position - from) / half, 2, 0.05);
+  assert.equal(sent(processor, "ready")[0].rate, half);
+});
+
+test("plays up to eight channels, a mono track on every output, and refuses more", () => {
+  const { processor, send } = start({}, 4);
+  send({ type: "play" });
+  const [left, right] = render(processor, 0.5, { all: true });
+  near(measure(left).rms, 0.354, 0.02);
+  near(measure(right).rms, 0.354, 0.02);
+
+  const mono = start({}, 1);
+  mono.send({ type: "play" });
+  const outputs = render(mono.processor, 0.5, { all: true, outputs: 3 });
+  for (const channel of outputs) near(measure(channel).rms, 0.354, 0.02);
+
+  const wide = create();
+  wide.send({ type: "load", id: 2, channels: Array.from({ length: 9 }, () => new Float32Array(RATE)) });
+  const [error] = sent(wide.processor, "error");
+  assert.equal(error.id, 2);
+  assert.match(error.message, /1 to 8 channels/);
+});
+
+test("a scrub with no news for scrubHold seconds lets go", () => {
+  const { processor, send } = start({ scrubHold: 0.1 });
+  send({ type: "scrub", position: 3 * RATE, slack: 0 });
+  near(rms(render(processor, 0.08)), 0.3, 0.1);
+  assert.notEqual(processor.scrubTarget, null);
+  render(processor, 0.05);
+  assert.equal(processor.scrubTarget, null);
+  assert.ok(render(processor, 0.1).every((v) => v === 0));
+});
+
+test("tells the host when playback runs off the end", () => {
+  const { processor, send } = start({ loop: false });
+  send({ type: "seek", position: 19.5 * RATE });
+  send({ type: "play" });
+  render(processor, 1);
+  assert.equal(sent(processor, "ended").length, 1);
+});
+
+test("drop frees the track and answers", () => {
+  const { processor, send } = start();
+  send({ type: "drop", id: 3 });
+  assert.deepEqual(sent(processor, "dropped"), [{ type: "dropped", id: 3 }]);
+  send({ type: "play" });
+  assert.ok(render(processor, 0.1).every((v) => v === 0));
+});
+
+test("a like track reuses the source and cuts to it with nothing of the old one", () => {
+  const { processor, send } = start();
+  send({ type: "play" });
+  render(processor, 0.5);
+  const counter = countCreates(processor);
+  const silence = () => new Float32Array(20 * RATE);
+  send({ type: "load", channels: [silence(), silence()], position: START });
+  assert.equal(counter.creates, 0);
+  send({ type: "play" });
+  assert.ok(render(processor, 0.2).every((v) => v === 0), "the old track was heard after the load");
+});
+
+test("a stereo track at the context rate takes over the warm-up source", () => {
+  const { processor, send } = create();
+  const counter = countCreates(processor);
+  send({ type: "load", channels: [tone(), tone()] });
+  assert.equal(counter.creates, 0);
+  send({ type: "settings", settings: { gain: 1 } });
+  send({ type: "seek", position: START });
+  send({ type: "play" });
+  near(measure(render(processor, 1)).hz, 440, 1);
 });

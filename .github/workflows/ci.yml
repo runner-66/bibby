@@ -60,11 +60,15 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: web
       - run: npm test --prefix web
+      - name: Pack the npm package
+        run: |
+          node web/pack.mjs build-npm
+          npm pack ./build-npm --dry-run
       - name: Collect the demo page
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           mkdir site
-          cp web/index.html web/style.css web/app.js web/worklet.js build-wasm/bibby_web.wasm site/
+          cp web/index.html web/style.css web/app.js web/bibby.js web/bibby-processor.js build-wasm/bibby_worklet.wasm site/
       - uses: actions/upload-pages-artifact@v5.0.1
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
