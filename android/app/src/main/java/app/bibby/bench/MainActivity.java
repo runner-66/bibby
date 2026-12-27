@@ -86,6 +86,10 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
     private static final class DeckUi {
         double speed = 1, pitch, formant, crisp, gain = -3, bpm, downbeat;
         boolean lock = true, hold, limiter;
+        // With the pitch lock off the pitch is coupled to the speed like a record's: it moves with the speed from
+        // where both were when the lock went off (or the pitch was last set), and when the lock goes back on it stays
+        // where it went. `pitch` is the pitch heard, which the slider shows.
+        double coupledPitch, coupledSpeed;
         String name = "Empty";
         volatile long length;
         int rate = 44100;
@@ -100,7 +104,7 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
     private Button play;
     private WaveView zoom, overview;
     private SeekBar speed, pitch, formant, crisp, gain;
-    private TextView speedLabel;
+    private TextView speedLabel, pitchLabel;
     private CheckBox pitchLock, formantHold, limiter, hint;
     private EditText trackBpm, targetBpmField;
     private Spinner deckPick, variant, copies, buffer;
@@ -180,6 +184,7 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
         speed = slider(column, "Speed", -2, 2, 0.01, 1);
         speedLabel = (TextView) column.getChildAt(column.getChildCount() - 2);
         pitch = slider(column, "Pitch", -12, 12, 0.1, 0);
+        pitchLabel = (TextView) column.getChildAt(column.getChildCount() - 2);
         formant = slider(column, "Formant", -12, 12, 0.1, 0);
         crisp = slider(column, "Crisp highs", 0, 1, 0.01, 0);
         gain = slider(column, "Gain", -24, 0, 0.5, -3);
@@ -369,10 +374,11 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
         if (speed == null || updatingUi) return;
         DeckUi d = decks[sel];
         d.speed = value(speed);
-        d.pitch = value(pitch);
         d.formant = value(formant);
         d.crisp = value(crisp);
         d.gain = value(gain);
+        // Lock off: the coupling starts where the pitch and speed are. Lock on: the pitch stays where it went.
+        if (d.lock != pitchLock.isChecked()) couple(d);
         d.lock = pitchLock.isChecked();
         d.hold = formantHold.isChecked();
         d.limiter = limiter.isChecked();
@@ -382,10 +388,35 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
         speedLabel.setText(byTempo ? fmt("Speed  %.3f from tempo", targetBpm / d.bpm) : fmt("Speed  %.2f", d.speed));
         for (int i = 0; i < decks.length; i++) {
             DeckUi x = decks[i];
-            double s = x.bpm > 0 && targetBpm > 0 ? targetBpm / x.bpm : x.speed;
-            Native.set(i, s, x.lock, x.pitch, x.hold, x.formant, x.crisp, x.limiter, x.gain);
+            double s = deckSpeed(x);
+            // With the lock off the pitch follows the speed, the tempo target's included. Bibby moves the pitch by
+            // the speed itself there, so it is sent without that part.
+            if (!x.lock) x.pitch = x.coupledPitch + 12 * (octaves(s) - octaves(x.coupledSpeed));
+            Native.set(i, s, x.lock, x.lock ? x.pitch : x.pitch - 12 * octaves(s), x.hold, x.formant, x.crisp,
+                    x.limiter, x.gain);
+        }
+        if (!d.lock) {
+            updatingUi = true;
+            setValue(pitch, d.pitch);
+            updatingUi = false;
+            pitchLabel.setText(fmt("Pitch  %.2f", d.pitch));
         }
         Native.tune(hint.isChecked());
+    }
+
+    private double deckSpeed(DeckUi d) {
+        return d.bpm > 0 && targetBpm > 0 ? targetBpm / d.bpm : d.speed;
+    }
+
+    /** Octaves a speed moves the pitch by with the lock off; a speed near 0 must not send it to minus infinity. */
+    private static double octaves(double speed) {
+        return Math.log(Math.max(Math.abs(speed), 1.0 / 8)) / Math.log(2);
+    }
+
+    /** Starts the selected deck's coupling of pitch to speed over from where both are now. */
+    private void couple(DeckUi d) {
+        d.coupledPitch = d.pitch;
+        d.coupledSpeed = deckSpeed(d);
     }
 
     /** Where the selected deck is as heard: the engine runs ahead of the speaker by its latency. */
@@ -532,6 +563,11 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
             @Override
             public void onProgressChanged(SeekBar b, int progress, boolean fromUser) {
                 label.setText(fmt("%s  %.2f", name, value(b)));
+                // The pitch set by hand: with the lock off, the coupling starts over from here
+                if (b == pitch && !updatingUi) {
+                    decks[sel].pitch = value(b);
+                    couple(decks[sel]);
+                }
                 pushAll();
             }
 

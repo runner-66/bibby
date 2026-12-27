@@ -109,6 +109,20 @@ test("applies settings while playing", async () => {
   assert.equal(await page.isChecked("#limiter"), false);
 });
 
+test("with the pitch lock off the pitch follows the speed, and stays where it went when the lock goes on", async () => {
+  await page.click("#reset");
+  await page.fill("#pitch", "2");
+  await page.uncheck("#pitchLock");
+  assert.equal(await page.textContent('output[for="pitch"]'), "+2.0 st");
+  await page.fill("#speed", "0.5");
+  assert.equal(await page.textContent('output[for="pitch"]'), "-10.0 st");
+  await page.check("#pitchLock");
+  await page.fill("#speed", "1");
+  assert.equal(await page.textContent('output[for="pitch"]'), "-10.0 st");
+  await page.click("#reset");
+  assert.equal(await page.textContent('output[for="pitch"]'), "0.0 st");
+});
+
 test("jumps and scrubs", async () => {
   await page.click("#play"); // pause
   await until(() => document.getElementById("play").textContent === "Play");

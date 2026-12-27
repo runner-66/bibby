@@ -325,3 +325,200 @@ test("reports count the messages handled, so a host can tell a report follows it
   assert.equal(report.handled, before + 1);
   near(report.position / RATE, 2, 0.01);
 });
+
+// A linear chirp: with the pitch lock on, the frequency coming out says which part of the track is heard
+const CHIRP_FROM = 300;
+const CHIRP_SLOPE = 1500; // Hz per second of track
+const chirp = Float32Array.from({ length: 6 * RATE }, (_, i) => {
+  const t = i / RATE;
+  return 0.5 * Math.sin(2 * Math.PI * (CHIRP_FROM * t + (CHIRP_SLOPE / 2) * t * t));
+});
+
+// The track second heard at each 5 ms of `samples`, from the frequency over 512 samples; NaN where it is quiet
+function heard(samples) {
+  const positions = [];
+  for (let centre = 256; centre + 256 < samples.length; centre += 220) {
+    const window = samples.slice(centre - 256, centre + 256);
+    const { hz, rms: level } = measure([...new Float32Array(512), ...window]);
+    positions.push({ time: centre / RATE, track: level > 0.05 ? (hz - CHIRP_FROM) / CHIRP_SLOPE : Number.NaN });
+  }
+  return positions;
+}
+
+// Drags along `path` (seconds of context time to seconds of track) with a pointer message every 1/60 s, and counts
+// the restarts the processor makes on its own (seeks it was not sent)
+function drag(settings, path, seconds) {
+  const { processor, send } = create();
+  send({ type: "load", channels: [chirp, chirp] });
+  send({ type: "settings", settings: { gain: 1, ...settings } });
+  send({ type: "seek", position: path(0) * RATE });
+  const counter = { restarts: 0 };
+  const seek = processor.seek.bind(processor);
+  processor.seek = (position) => {
+    counter.restarts++;
+    seek(position);
+  };
+  const out = [];
+  let next = 0;
+  for (let n = 0; n < (seconds * RATE) / 128; n++) {
+    const time = (n * 128) / RATE;
+    if (time >= next) {
+      send({ type: "scrub", position: path(time) * RATE, slack: 0 });
+      next += 1 / 60;
+    }
+    out.push(...render(processor, 128 / RATE));
+  }
+  return { processor, out, restarts: counter.restarts };
+}
+
+const median = (values) => values.toSorted((a, b) => a - b)[values.length >> 1];
+const FAST = { scrubTime: 0.02, scrubRestart: 0.015 };
+const steady = (time) => (time < 0.2 ? 1 : Math.min(2, 1 + (time - 0.2)));
+
+test("a steady drag is heard close to the pointer, and with scrubRestart on it", () => {
+  const lags = {};
+  for (const [name, settings] of [["follower", {}], ["restarts", FAST]]) {
+    const { out, restarts } = drag(settings, steady, 1.6);
+    const positions = heard(out);
+    // How long ago the pointer was where the sound is now
+    const lag = median(
+      positions
+        .filter(({ time, track }) => time > 0.45 && time < 1.15 && Number.isFinite(track))
+        .map(({ time, track }) => time - (0.2 + track - 1)),
+    );
+    const onset = positions.find(({ time, track }) => time > 0.2 && track > 1.003).time - 0.203;
+    lags[name] = { lag, onset, restarts };
+  }
+  console.log(`  steady drag: ${JSON.stringify(lags, (_, v) => (typeof v === "number" ? +v.toFixed(3) : v))}`);
+  // Before the follower took the pointer's speed, the sound trailed by 93 ms and started 107 ms late. The playhead never
+  // runs ahead of the pointer, so the sound trails it by about the vocoder's half frame.
+  assert.ok(Math.abs(lags.follower.lag) < 0.06, `follower lag ${lags.follower.lag}`);
+  assert.ok(Math.abs(lags.restarts.lag) < 0.05, `restart lag ${lags.restarts.lag}`);
+  assert.ok(lags.restarts.onset < 0.03, `restart onset ${lags.restarts.onset}`);
+  // A start, a stop and a few corrections, not a restart at every pointer message
+  assert.ok(lags.restarts.restarts <= 5, `${lags.restarts.restarts} restarts`);
+});
+
+test("with scrubRestart a flick is heard at the pointer sooner", () => {
+  const flick = (time) => (time < 0.2 ? 1 : 1.3);
+  const landed = {};
+  for (const [name, settings] of [["follower", {}], ["restarts", FAST]]) {
+    const { out } = drag(settings, flick, 1);
+    const at = heard(out).find(({ time, track }) => time > 0.2 && Math.abs(track - 1.3) < 0.005);
+    landed[name] = at ? at.time - 0.2 : Infinity;
+  }
+  console.log(`  flick lands after ${(1000 * landed.follower).toFixed(0)} ms, with restarts ${(1000 * landed.restarts).toFixed(0)} ms`);
+  assert.ok(landed.restarts < 0.07, `${landed.restarts} s`);
+  assert.ok(landed.restarts < landed.follower);
+});
+
+test("scrubTime sets how quickly the playhead closes in on a pointer at rest", () => {
+  // One jump of a pointer that was at rest gives no speed to follow, only a gap to close
+  const closed = {};
+  for (const scrubTime of [0.01, 0.08]) {
+    const { processor, send } = start({ scrubTime });
+    send({ type: "seek", position: 1 * RATE });
+    send({ type: "scrub", position: 1 * RATE, slack: 0 });
+    render(processor, 0.2);
+    send({ type: "scrub", position: 1.02 * RATE, slack: 0 });
+    render(processor, 0.03);
+    closed[scrubTime] = processor.position / RATE - 1;
+  }
+  assert.ok(closed[0.01] > 2 * closed[0.08], JSON.stringify(closed));
+});
+
+test("with scrubRestart a back and forth drag follows the pointer without restarting at every message", () => {
+  const wobble = (time) => 1.5 + 0.15 * Math.sin(2 * Math.PI * 1.5 * time);
+  const { out, restarts } = drag(FAST, wobble, 2.2);
+  const positions = heard(out).filter(({ time, track }) => time > 0.4 && Number.isFinite(track));
+  const error = positions.reduce((sum, { time, track }) => sum + Math.abs(track - wobble(time)), 0) / positions.length;
+  console.log(`  back and forth: ${(1000 * error).toFixed(1)} ms off on average, ${restarts} restarts in 2.2 s`);
+  // The sound trails the pointer by about the half frame, which a swinging pointer turns into an error of that size
+  assert.ok(error < 0.07, `${error} s off`);
+  // 132 pointer messages: a restart for a start and a stop or so, not for every message
+  assert.ok(restarts <= 5, `${restarts} restarts`);
+});
+
+test("with scrubRestart a drag that stops rests where the pointer stopped", () => {
+  const { processor } = drag(FAST, steady, 1.6);
+  near(processor.position / RATE, 2, 0.002);
+});
+
+test("a slow jittery reverse drag with scrubRestart does not restart over and over", () => {
+  const { processor, send } = start(FAST);
+  let seed = 7;
+  const noise = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+  const origin = 12 * RATE;
+  send({ type: "seek", position: origin });
+  let restarts = 0;
+  const seek = processor.seek.bind(processor);
+  processor.seek = (position) => {
+    restarts++;
+    seek(position);
+  };
+  for (let event = 0; event < (4 * RATE) / 384; event++) {
+    const x = Math.round(-30 * ((event * 384) / RATE) + noise());
+    send({ type: "scrub", position: origin + x * PIXEL, slack: PIXEL });
+    render(processor, 384 / RATE);
+  }
+  console.log(`  ${resyncs(processor)} resyncs and ${restarts} restarts in 4 s of slow reverse scrubbing`);
+  assert.ok(resyncs(processor) <= 3, `${resyncs(processor)} resyncs`);
+  // A pixel at a time is a real jump in speed, from holding to about 0.6x, so these restart: about 10 a second
+  assert.ok(restarts <= 60, `${restarts} restarts`);
+  assert.ok(processor.position < origin - 0.3 * RATE, "it went backwards");
+});
+
+// Drags along `path` with a pointer message every 1/60 s, keeping the speed each block was played at
+function dragSpeeds(settings, path, seconds) {
+  const { processor, send } = create();
+  send({ type: "load", channels: [chirp, chirp] });
+  send({ type: "settings", settings: { gain: 1, ...settings } });
+  send({ type: "seek", position: path(0) * RATE });
+  const speeds = [], out = [];
+  const t0 = globalThis.currentTime; // pointer times are context times, which run on from test to test
+  let next = 0;
+  for (let n = 0; n < (seconds * RATE) / 128; n++) {
+    const time = (n * 128) / RATE;
+    if (time >= next) {
+      send({ type: "scrub", position: path(time) * RATE, slack: 0, time: t0 + time });
+      next += 1 / 60;
+    }
+    out.push(...render(processor, 128 / RATE));
+    speeds.push({ time, speed: processor.speed });
+  }
+  return { processor, speeds, out };
+}
+
+test("with the pitch lock off a drag plays like a record: its speed, heard as pitch, moves smoothly", () => {
+  const { speeds } = dragSpeeds({ pitchLock: false }, steady, 1.6);
+  const run = speeds.filter(({ time }) => time > 0.5 && time < 1.1);
+  const held = run.filter(({ speed }) => speed === 0).length;
+  const ripple = Math.max(...run.slice(1).map(({ speed }, i) => Math.abs(speed - run[i].speed)));
+  // The pointer moves through the track at 1x
+  const off = Math.max(...run.map(({ speed }) => Math.abs(speed - 1)));
+  console.log(`  record drag: ${held} held blocks, speed steps at most ${ripple.toFixed(3)}, off the pointer by ${off.toFixed(2)}`);
+  // The follower alone steps the speed at every pointer move, 20% or more: heard as a buzz of pitch sweeps
+  assert.equal(held, 0);
+  assert.ok(ripple < 0.03, `speed steps ${ripple} a block`);
+  assert.ok(off < 0.05, `speed off the pointer's by ${off}`);
+});
+
+test("with the pitch lock off a held scrub is silent, as a held record is", () => {
+  const { processor, send } = start({ pitchLock: false });
+  send({ type: "scrub", position: 3 * RATE, slack: 0 });
+  render(processor, 2);
+  const held = render(processor, 0.5);
+  assert.ok(rms(held) < 0.001, `held record sounds at ${rms(held)}`);
+  near(processor.position / RATE, 3, 0.01);
+});
+
+test("a back and forth scratch turns by reading back over what it played, not by restarting", () => {
+  // Forward from where the scrub starts, then swinging ahead of it: every turn reads back
+  const scratch = (time) => (time < 0.3 ? 1.5 + 0.5 * time : 1.65 + 0.05 * Math.sin(2 * Math.PI * 3 * (time - 0.3)));
+  for (const pitchLock of [false, true]) {
+    const { processor } = dragSpeeds({ pitchLock }, scratch, 2.3);
+    const turns = (2 * 3 * 2) | 0;
+    console.log(`  ${pitchLock ? "locked" : "unlocked"} scratch: ${resyncs(processor)} resyncs over ${turns} turns`);
+    assert.ok(resyncs(processor) <= 1, `${resyncs(processor)} resyncs`);
+  }
+});

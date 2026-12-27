@@ -48,11 +48,12 @@ void fill(void *, int64_t pos, int frames, float **chans) { js_fill((double)pos,
 
 extern "C" {
 
-// NULL when channels is outside 1..web_max_channels() or the heap has no room for the source
-bibby_source *web_create(int channels, double in_rate, double out_rate, int xfade)
+// NULL when channels is outside 1..web_max_channels() or the heap has no room for the source. fft_size 0 is the
+// default frame, see bibby_create_frame.
+bibby_source *web_create(int channels, double in_rate, double out_rate, int xfade, int fft_size)
 {
     if (channels < 1 || channels > kMaxChannels) return nullptr;
-    return bibby_create(fill, nullptr, channels, in_rate, out_rate, 0.1f, 0, xfade);
+    return bibby_create_frame(fill, nullptr, channels, in_rate, out_rate, 0.1f, 0, xfade, fft_size);
 }
 
 int web_max_channels() { return kMaxChannels; }
@@ -64,7 +65,7 @@ float *web_output(int channel) { return outputs[channel]; }
 
 double web_process(bibby_source *s, int frames) { return bibby_process(s, outputs, frames < kBlock ? frames : kBlock); }
 
-// 0: resyncs, 1: stalls, 2: fill calls, 3: analysis frames since the last seek
+// 0: resyncs, 1: stalls, 2: fill calls, 3: analysis frames since the last seek, 4: drift (bibby_stats.drift)
 double web_stat(const bibby_source *s, int which)
 {
     bibby_stats stats;
@@ -75,6 +76,7 @@ double web_stat(const bibby_source *s, int which)
     case 1: return (double)stats.stalls;
     case 2: return (double)stats.pulls;
     case 3: return (double)stats.frames;
+    case 4: return stats.drift;
     default: return 0;
     }
 }

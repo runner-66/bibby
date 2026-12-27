@@ -745,6 +745,101 @@ static void testDeck()
     }
 }
 
+// ---- a deck as a record: with the pitch lock off the speed is the pitch, turns read back over what was played ----
+static int64_t resyncsOf(bibby_source *s)
+{
+    bibby_stats st{};
+    st.struct_size = (int)sizeof st;
+    bibby_get_stats(s, &st);
+    return st.resyncs;
+}
+
+static void testRecord()
+{
+    const double step = 2 * M_PI * 440 / 44100 * 0.5;  // largest sample step of the clean sine at 1x
+    // Unlocked, a change of speed moves the pitch with it, so the queued output just plays slower or faster: the
+    // position moves by exactly the speed every block, never jumps by the queue's length
+    {
+        Deck d(440);
+        for (int i = 0; i < 20; i++) d.block(0.7, 0, 0, 0, 0);
+        double worst = 0, pos = bibby_get_position(d.s);
+        for (int i = 0; i < 200; i++) {
+            const double v = i % 20 < 10 ? 0.3 : 0.7;
+            d.block(v, 0, 0, 0, 0);
+            const double now = bibby_get_position(d.s);
+            worst = std::max(worst, std::fabs(now - pos - v * 256));
+            pos = now;
+        }
+        std::printf("  unlocked speed changes: position off by at most %.2f samples a block\n", worst);
+        CHECK(worst < 1, "unlocked speed change moved the position %g samples off the speed", worst);
+    }
+    // A turn reads back over what was played, unlocked or locked: no restart, the position goes back exactly, and
+    // the sound does not step
+    for (int lock = 0; lock < 2; lock++) {
+        Deck d(440);
+        for (int i = 0; i < 40; i++) d.block(0.7, lock, 0, 0, 0);
+        const int64_t r0 = resyncsOf(d.s);
+        const double p0 = bibby_get_position(d.s);
+        const size_t from = d.out.size();
+        for (int i = 0; i < 10; i++) d.block(-0.7, lock, 0, 0, 0);
+        const double back = bibby_get_position(d.s) - p0;
+        for (int i = 0; i < 10; i++) d.block(0.7, lock, 0, 0, 0);
+        const double there = bibby_get_position(d.s) - p0;
+        const double w = d.maxStep(from - 256, d.out.size());
+        std::printf("  %s turn: %lld restarts, back %.0f and there again %.0f, step %.3f\n",
+                    lock ? "locked" : "unlocked", (long long)(resyncsOf(d.s) - r0), back, there, w);
+        CHECK(resyncsOf(d.s) == r0, "a %s turn restarted the stream", lock ? "locked" : "unlocked");
+        CHECK(std::fabs(back + 0.7 * 2560) < 1 && std::fabs(there) < 1, "turn position: back %g, there %g", back,
+              there);
+        CHECK(w < step * 1.3, "a %s turn steps %g, a plain sine step is %g", lock ? "locked" : "unlocked", w, step);
+    }
+    // Reading back stops where the stream started: past it, the stream restarts the way it is heard, once
+    {
+        Deck d(440);
+        for (int i = 0; i < 4; i++) d.block(1, 0, 0, 0, 0);
+        const int64_t r0 = resyncsOf(d.s);
+        const double p0 = bibby_get_position(d.s);
+        for (int i = 0; i < 40; i++) d.block(-1, 0, 0, 0, 0);
+        const double moved = bibby_get_position(d.s) - p0;
+        CHECK(resyncsOf(d.s) == r0 + 1, "reading back past the start: %lld restarts, expected 1",
+              (long long)(resyncsOf(d.s) - r0));
+        CHECK(std::fabs(moved + 40 * 256) < 2, "reading back past the start moved %g", moved);
+        for (const float y : d.out) CHECK(std::isfinite(y) && std::fabs(y) < 1.5, "bad sample");
+    }
+}
+
+// bibby_create_frame: a smaller frame for scrubbing, heard sooner
+static void testCreateFrame()
+{
+    Input in = sine(2, 2, 440);
+    bibby_source *base = bibby_create_frame(fillCb, &in, 2, 44100, 44100, 0.1f, 0, 0, 0);
+    CHECK(base && bibby_fft_size(base) == 4096, "fft_size 0: frame %d", base ? bibby_fft_size(base) : 0);
+    bibby_source *half = bibby_create_frame(fillCb, &in, 2, 44100, 44100, 0.1f, 0, 0, 2048);
+    CHECK(half && bibby_fft_size(half) == 2048, "fft_size 2048: frame %d", half ? bibby_fft_size(half) : 0);
+    if (base && half)
+        CHECK(bibby_latency(half) < bibby_latency(base), "a half frame is not heard sooner: %d against %d",
+              bibby_latency(half), bibby_latency(base));
+    for (int bad : {256, 3000, 8192, -1})
+        CHECK(bibby_create_frame(fillCb, &in, 2, 44100, 44100, 0.1f, 0, 0, bad) == nullptr, "fft_size %d accepted",
+              bad);
+    // a small frame plays like the default one, a sine at its own pitch and level
+    if (half) {
+        bibby_set_ratios(half, 0.8, 1.0, 1.0);
+        bibby_seek(half, 0);
+        std::vector<float> a(512), b(512);
+        float *p[2] = {a.data(), b.data()};
+        double e = 0;
+        for (int i = 0; i < 60; i++) {
+            bibby_process(half, p, 512);
+            if (i > 10) e += rms(a, 0, 512);
+        }
+        e /= 49;
+        CHECK(std::fabs(20 * std::log10(e / 0.35355)) < 0.5, "half frame level %g", e);
+    }
+    bibby_destroy(base);
+    bibby_destroy(half);
+}
+
 // ---- crisp highs (grain path) ----
 static double bandRms(const std::vector<float> &x, size_t from, size_t to)
 {
@@ -1403,6 +1498,8 @@ int main()
     testModulated();
     testRates();
     testDeck();
+    testRecord();
+    testCreateFrame();
     testUnity();
     testTreble();
     testCrisp();

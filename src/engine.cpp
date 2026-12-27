@@ -31,7 +31,8 @@
 
 namespace bibby {
 
-bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF, int dTol, int xf)
+bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF, int dTol, int xf,
+                  int fftN)
 {
     // Successive engines take shares spread by the golden ratio, so any number of them stay apart
     static std::atomic<uint32_t> engines{0};
@@ -50,7 +51,13 @@ bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double out
     minFactor = std::isfinite(minF) && minF > 0 ? std::min(minF, 1.0f) : 0.1f;
     // Default: a quarter of a second of input (11050 at 44.1 kHz), so it means the same at every rate
     driftTol = dTol > 0 ? dTol : (int)std::lround(11050.0 * inR / 44100.0);
+    // A smaller frame on request: a power of two from 512, the smallest the low band supports, up to the default.
+    // Every rate and frequency stays as it is, so only the time per frame changes.
     N = fftSizeFor(inR);
+    if (fftN != 0) {
+        if (fftN < 512 || fftN > N || (fftN & (fftN - 1)) != 0) return false;
+        N = fftN;
+    }
     H2 = N / 2;
     NB = N / 2 + 1;
     xfade = std::clamp(xf, 0, N);
@@ -90,7 +97,8 @@ bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double out
     ola.assign(C, 2 * N);
     olaW.assign(2 * N, 0.f);
     sinc = &sincTable();
-    int64_t F = nextPow2(2 * N + (int64_t)(kChunk * kMaxQ) + 4 * kZeros * (int)kMaxQ + 64);
+    int64_t F = nextPow2(2 * N + (int64_t)(kChunk * kMaxQ) + 4 * kZeros * (int)kMaxQ + 64 +
+                         (int64_t)std::ceil(inR * kHistorySeconds));
     fifoMask = F - 1;
     fifo.assign(C, F);
     pullBuf.assign(C, N);
@@ -181,8 +189,13 @@ void Source::setRatios(double tr, double p, double formant)
     if (qq < 1.0 / kMaxQ) p = 1.0 / (kMaxQ * rateRatio);
     int newDir = tr < 0 ? -1 : 1;
     bool newFreeze = tr == 0.0;
-    // reversing direction restarts the stream where the output is
-    if (primed && !newFreeze && newDir != dir) resyncPending = true;
+    // A turn reads back over the output already made, the way a record turns back: no restart, so no crossfade
+    // between two streams of unrelated phase. Only with too little kept behind the read point does the stream
+    // restart where the output is, the other way.
+    const bool turned = primed && !newFreeze && newDir != dir * rdir;
+    if (turned && rdir < 0) rdir = 1;
+    else if (turned && canReadBack(kChunk)) rdir = -1;
+    else if (turned) resyncPending = true;
     if (primed || oNow) {
         eBase = E;
         oBase = oNow;
@@ -191,16 +204,33 @@ void Source::setRatios(double tr, double p, double formant)
     // so it takes a different time to drain. Move the expected position with it, so a
     // pitch jump is not mistaken for drift (which would bend the tempo or resync).
     // Tempo changes are left to the drift controller, by design.
-    if (primed && !resyncPending && newDir == dir && !freeze && !newFreeze) {
+    // The queue was made at the stretch q / v, and what it is off by once drained depends
+    // only on how that stretch changes. Speed and pitch moving together (pitch lock off: a
+    // record) keep it: the queue just plays slower or faster and nothing is off. So a change
+    // is taken as that coupled part plus the rest, and only a rest that is pitch moves E.
+    if (primed && !resyncPending && !turned && rdir > 0 && !freeze && !newFreeze) {
         double queued = (double)(sCur - resPos);
         double qNew = p * rateRatio;
         double vNew = std::fabs(tr) * rateRatio;
-        if (queued > 0 && qNew != q) eBase += dir * queued * std::min(v, vNew) * (1.0 / q - 1.0 / qNew);
+        if (queued > 0 && qNew != q) {
+            double dq = std::log(qNew / q);
+            double dv = std::log(vNew / v);
+            double shift = queued * std::min(v, vNew) * (1.0 / q - 1.0 / qNew);
+            if (dq * dv > 0)  // partly coupled: the rest is pitch if the pitch moved further
+                shift = std::fabs(dq) > std::fabs(dv) ? queued * (v / q - vNew / qNew) : 0.0;
+            eBase += dir * shift;
+        }
     }
     timeRatio = tr;
     pitch = p;
     freeze = newFreeze;
-    if (!newFreeze) dir = newDir;
+    // The stream's own direction changes only with a restart: prime starts it the way that is heard
+    if (!newFreeze && !primed) {
+        dir = newDir;
+        rdir = 1;
+    } else if (!newFreeze && resyncPending && dir * rdir != newDir) {
+        dir = newDir * rdir;
+    }
     v = std::fabs(tr) * rateRatio;
     q = p * rateRatio;
     // pitch-up drops everything that would land above Nyquist, a brick wall
@@ -359,7 +389,11 @@ void Source::transientParams(double &gain2, double &rampK) const
 
 void Source::prime()
 {
+    lastDrift = 0;  // a primed stream is where the output should be
     BIBBY_PROF(P_PRIME);
+    // A stream that was being read back starts over the way it was heard
+    dir *= rdir;
+    rdir = 1;
     feValid = false;
     // Fresh stream at E: frame 0 is centred on round(E), first half zeros.
     int64_t p0 = (int64_t)std::llround(E);
@@ -403,6 +437,7 @@ void Source::prime()
     emitted = 0;
     lim.beginStream();
     resPos = H2;  // output starts exactly at frame 0's centre, no discard needed
+    histStart = H2;
     frameCount = 0;
     histCount = 0;
     histHead = 0;
@@ -1102,10 +1137,12 @@ double Source::process(float **out, int n)
     resyncsThisCall = 0;
     while (done < n) {
         int m = std::min(kChunk, n - done);
+        // Read back as far as the FIFO keeps: past that, the stream restarts the way it is heard
+        if (primed && rdir < 0 && !resyncPending && !canReadBack(m)) resyncPending = true;
         if (!primed || resyncPending) runUnit();
-        // vocoder samples needed for m outputs
+        // vocoder samples needed for m outputs. Reading back needs none ahead of the read point.
         auto needEnd = [&]() {
-            double last = resPos + (m - 1) * q;
+            double last = resPos + (rdir > 0 ? (m - 1) * q : 0.0);
             return (int64_t)std::floor(last) + resHalf + 2 + lim.lookahead();
         };
         int guard = 0;
@@ -1123,7 +1160,7 @@ double Source::process(float **out, int n)
         credit += m * q * unitsPerHop() / std::max(1.0, hsNom);
         if (credit > 3.0 * unitsPerHop()) credit = 3.0 * unitsPerHop();
         const int64_t room = fifoMask + 1 - N - kChunk * (int64_t)kMaxQ;
-        while (credit >= 1 && emitted < needEnd() + (int64_t)(2 * hsNom) + resHalf && !resyncPending &&
+        while (rdir > 0 && credit >= 1 && emitted < needEnd() + (int64_t)(2 * hsNom) + resHalf && !resyncPending &&
                emitted - (int64_t)std::floor(resPos) < room) {
             runUnit();
             credit -= 1;
@@ -1133,7 +1170,7 @@ double Source::process(float **out, int n)
             for (int c = 0; c < C; c++) std::fill(out[c] + done, out[c] + done + m, 0.f);
         done += m;
         oNow += m;
-        if (!freeze) E = eBase + dir * v * (double)(oNow - oBase);
+        if (!freeze) E = eBase + dir * rdir * v * (double)(oNow - oBase);
     }
     return E;
 }

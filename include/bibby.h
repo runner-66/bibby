@@ -80,6 +80,16 @@ typedef void (*bibby_fill_fn)(void *user, int64_t pos, int frames, float **chans
  */
 BIBBY_API bibby_source *bibby_create(bibby_fill_fn fill, void *user, int channels, double in_rate, double out_rate,
                                      float min_factor, int drift_tol, int xfade);
+
+/*
+ * bibby_create with a smaller frame. fft_size 0 is the default (bibby_fft_size of a source made by bibby_create);
+ * otherwise a power of two from 512 up to the default, or NULL. With pitch lock, a change of speed is heard after half
+ * a frame, about 46 ms at the default 4096 at 44.1 kHz, so a host that scrubs can follow the pointer much more
+ * closely with a second source at a quarter of the frame. The sound is rougher, low voices and bass most. Takes no
+ * more memory than bibby_memory_size.
+ */
+BIBBY_API bibby_source *bibby_create_frame(bibby_fill_fn fill, void *user, int channels, double in_rate,
+                                           double out_rate, float min_factor, int drift_tol, int xfade, int fft_size);
 BIBBY_API void bibby_destroy(bibby_source *s);
 
 /*
@@ -104,8 +114,13 @@ BIBBY_API void bibby_set_ratios(bibby_source *s, double time_ratio, double pitch
  * DJ deck control, one call for the whole control surface. Cheap enough to call before every
  * block, also while the platter is scrubbed.
  *   speed             signed varispeed or platter rate, 1 = normal, 0 = hold, < 0 = backwards.
+ *                     A turn reads back over the output of the last quarter second or so, the way a
+ *                     record turns back: no restart. Further back than that, or than where the stream
+ *                     started (a seek), it restarts there with the crossfade.
  *   pitch_lock        1: speed changes the tempo only. 0: speed changes the pitch too (record
- *                     style). Flipping it never restarts the stream.
+ *                     style). Flipping it never restarts the stream. Unlocked, speed and pitch move
+ *                     together and the output already made just plays slower or faster, so the
+ *                     position follows the speed exactly, as a record's does.
  *   pitch_semitones   pitch knob, added on top.
  *   formant_hold      1: the spectral envelope stays where the source had it (voices keep their
  *                     character when pitched). 0: the envelope follows the pitch.

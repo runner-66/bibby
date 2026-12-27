@@ -19,7 +19,8 @@ Run from the project folder. The Python tools need numpy.
 The tools call the binaries in `build`. `low_check.py` and `grain_check.py` take
 `bibby@exe=PATH` to measure another build next to the current one.
 
-The unit tests cover level, timing, channels, pitch, sample rates, freeze, reverse, deck controls,
+The unit tests cover level, timing, channels, pitch, sample rates, freeze, reverse, deck controls, turns
+that read back instead of restarting, record-style speed changes with the pitch lock off, frame size,
 treble (including tones where the low band crosses over), transparency at 1.0x, kick shape and
 pre-echo, tremolo and vibrato at 2x, crisp highs, block-size independence and allocations.
 `testRateEquality` renders the same sound at 48, 96, 192 and 384 kHz and checks that the band

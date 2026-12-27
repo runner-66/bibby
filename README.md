@@ -146,7 +146,8 @@ bibby_process(s, out, n);          // out[c][0..n), returns the input position
 
 `bibby_set_deck` is the whole DJ control surface. Call it from the thread that calls `bibby_process`:
 
-- `speed` is signed. Varispeed and platter scrubbing both feed it. 0 holds, negative plays backwards.
+- `speed` is signed. Varispeed and platter scrubbing both feed it. 0 holds, negative plays backwards. A turn reads
+  back over the last quarter second or so of output, the way a record turns back, without restarting the stream.
 - `pitchLock` 1 keeps the pitch while the speed changes. 0 lets the speed move the pitch like a record.
   Flipping it mid-stream, or scrubbing with it on, never restarts the stream.
 - `formantHold` 1 keeps the spectral envelope where the source had it, so a pitched voice keeps
@@ -161,7 +162,7 @@ position `pos`, reading backwards when `frames < 0`. A `time_ratio` of exactly 0
 
 | command | what it does |
 |---|---|
-| `build/bibby_tests` | unit tests (FFT, level, timing, channels, pitch, rates, kick shape, freeze, reverse, deck controls, no allocation, block-size independence, bad input, seeks and resyncs, memory, formant hold) |
+| `build/bibby_tests` | unit tests (FFT, level, timing, channels, pitch, rates, kick shape, freeze, reverse, deck controls, turns and record-style speed changes, frame size, no allocation, block-size independence, bad input, seeks and resyncs, memory, formant hold) |
 | `build/bibby_bench` | CPU use and worst block time. `build/bibby_bench spikes`: worst block while the controls move |
 | `build/bibby_run in.wav out.wav --stretch S --pitch ST` | render a file. Run it without arguments for the options (`--limit C` sets the output ceiling and turns the limiter on, the default 0 is off) |
 | `./run_tests.sh` | the test corpus through Bibby, plain and with formant hold and crisp highs, measured |

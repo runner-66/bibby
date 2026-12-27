@@ -41,26 +41,28 @@ void dummyFill(void *, int64_t, int, float **) {}
 
 // Build a source in `a`. Counting mode: only measure. Carving mode: use the block in `a`.
 bool buildSource(bibby_source *b, Arena &a, bibby_fill_fn fill, void *user, int channels, double in_rate,
-                 double out_rate, float min_factor, int drift_tol, int xfade)
+                 double out_rate, float min_factor, int drift_tol, int xfade, int fft_size)
 {
     ArenaScope scope(&a);
-    return b->s.init(fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade) && !a.failed;
+    return b->s.init(fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade, fft_size) && !a.failed;
 }
 
 // Bytes a source needs, 0 if the arguments are bad
 size_t measure(bibby_fill_fn fill, void *user, int channels, double in_rate, double out_rate, float min_factor,
-               int drift_tol, int xfade)
+               int drift_tol, int xfade, int fft_size)
 {
     if (!(in_rate >= 8000 && in_rate <= 384000)) return 0;
     Arena a;
     a.counting = true;
-    // Every buffer aliases this one, so it must hold the largest single row, 4 N floats or so
-    a.scratchCap = (size_t)32 * bibby::fftSizeFor(in_rate) + 65536;
+    // Every buffer aliases this one, so it must hold the largest single row: 4 N floats or so, or the FIFO's, which
+    // also keeps the history a turn reads back over and is rounded up to a power of 2
+    a.scratchCap = (size_t)32 * bibby::fftSizeFor(in_rate) + 65536 +
+                   (size_t)8 * (size_t)std::ceil(in_rate * bibby::Source::kHistorySeconds);
     a.scratch = (char *)std::malloc(a.scratchCap);
     bibby_source *probe = new (std::nothrow) bibby_source;
     size_t need = 0;
     if (a.scratch && probe &&
-        buildSource(probe, a, fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade))
+        buildSource(probe, a, fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade, fft_size))
         need = a.used;
     delete probe;
     std::free(a.scratch);
@@ -73,14 +75,19 @@ extern "C" {
 
 bibby_source *bibby_create(bibby_fill_fn fill, void *user, int channels, double in_rate, double out_rate,
                            float min_factor, int drift_tol, int xfade)
+{ return bibby_create_frame(fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade, 0); }
+
+bibby_source *bibby_create_frame(bibby_fill_fn fill, void *user, int channels, double in_rate, double out_rate,
+                                 float min_factor, int drift_tol, int xfade, int fft_size)
 {
-    const size_t need = measure(fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade);
+    const size_t need = measure(fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade, fft_size);
     if (!need) return nullptr;
     Arena a;
     a.base = (char *)std::malloc(need);
     a.cap = need;
     bibby_source *b = new (std::nothrow) bibby_source;
-    if (!a.base || !b || !buildSource(b, a, fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade)) {
+    if (!a.base || !b ||
+        !buildSource(b, a, fill, user, channels, in_rate, out_rate, min_factor, drift_tol, xfade, fft_size)) {
         delete b;
         std::free(a.base);
         return nullptr;
@@ -90,7 +97,7 @@ bibby_source *bibby_create(bibby_fill_fn fill, void *user, int channels, double 
 }
 
 size_t bibby_memory_size(int channels, double in_rate)
-{ return measure(dummyFill, nullptr, channels, in_rate, in_rate, 0.1f, 0, 0); }
+{ return measure(dummyFill, nullptr, channels, in_rate, in_rate, 0.1f, 0, 0, 0); }
 
 void bibby_destroy(bibby_source *s)
 {

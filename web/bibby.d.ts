@@ -23,6 +23,20 @@ export interface BibbySettings {
   loop: boolean;
   /** Seconds a scrub lasts with no new scrub call before it ends as if released. 0: until released. */
   scrubHold: number;
+  /** Seconds the playhead takes to close most of the gap to a scrub's pointer. 0.04 */
+  scrubTime: number;
+  /**
+   * Scrub on an engine with a frame this many times smaller: 1, 2 or 4. With pitch lock, a change of scrub speed is
+   * heard after half a frame (about 46 ms at 1), so a smaller frame follows the pointer more closely and sounds
+   * rougher. Experimental: the engine is made as if the track's rate were this many times lower. 1
+   */
+  scrubFrame: 1 | 2 | 4;
+  /**
+   * With pitch lock, seconds of track the heard sound may fall behind when a scrub starts moving from rest, before the
+   * stream restarts at the new speed instead of catching up. A restart is a short fade and costs a few ms of the audio
+   * thread. 0: never restart. 0
+   */
+  scrubRestart: number;
   /** Seconds between state reports. 1/60 */
   reportInterval: number;
 }
@@ -31,6 +45,14 @@ export interface BibbyState {
   type: "state";
   /** Track frame of the output at `time` */
   position: number;
+  /**
+   * Frames the sound runs from `position` along the track: what is heard at `time` is about position + drift. After a
+   * change of speed with pitch lock, the vocoder takes a while to catch up with the position. 0 after a seek.
+   */
+  drift: number;
+  /** Speed of the block that reached the output at `time`: signed, 0 while held. With `time`, carries the heard
+   * position on between reports. */
+  speed: number;
   /** Context time at which `position` reaches the output */
   time: number;
   playing: boolean;
@@ -100,8 +122,11 @@ export interface BibbyNode extends AudioWorkletNode {
   pause(): void;
   /** Track frame */
   seek(position: number): void;
-  /** Follow a pointer at `position` frames; null lets go. The pointer must move more than `slack` frames to count. */
-  scrub(position: number | null, slack?: number): void;
+  /**
+   * Follow a pointer at `position` frames; null lets go. The pointer must move more than `slack` frames to count.
+   * `at` is when the pointer was there, on the performance.now() clock (a pointer event's timeStamp). Default: now.
+   */
+  scrub(position: number | null, slack?: number, at?: DOMHighResTimeStamp): void;
   set(settings: Partial<BibbySettings>): void;
   addEventListener<K extends keyof BibbyEventMap>(
     type: K,

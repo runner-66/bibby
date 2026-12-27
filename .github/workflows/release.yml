@@ -1,6 +1,7 @@
 # Builds the release binaries and publishes them as a GitHub release when a version tag is pushed:
 #
-#   1. set the version in CMakeLists.txt (project(bibby VERSION x.y.z)) and commit
+#   1. set the version in CMakeLists.txt (project(bibby VERSION x.y.z)), add its section to CHANGELOG.md
+#      ("## x.y.z", which becomes the release notes) and commit
 #   2. git tag vx.y.z && git push origin vx.y.z
 #
 # A tag with a suffix (v0.2.0-rc1) makes a pre-release. The release is a draft until every job has uploaded its
@@ -43,8 +44,12 @@ jobs:
         run: |
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          # The notes are the version's section of CHANGELOG.md, or GitHub's list of changes when it has none
+          version="${GITHUB_REF_NAME#v}"
+          awk -v head="## ${version%%-*}" '$0 == head { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > notes.md
+          if grep -q '[^[:space:]]' notes.md; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag $pre \
-            --title "Bibby ${GITHUB_REF_NAME#v}" --generate-notes
+            --title "Bibby $version" "${notes[@]}"
 
   # bibby_run, the static and shared libraries, bibby.h and the CMake package, for Linux and macOS
   unix:
@@ -265,15 +270,12 @@ jobs:
         run: gh release upload "$GITHUB_REF_NAME" "$ASSET" "$TARBALL" --repo "$GITHUB_REPOSITORY" --clobber
       # Publishing uses npm trusted publishing: npm takes the job's GitHub identity (id-token: write) in place of a
       # token, and adds provenance on its own. The package's npm settings name this repository and release.yml as its
-      # trusted publisher. Off until the repository variable NPM_PUBLISH is "true". A tag with a suffix publishes
-      # under the "next" dist-tag.
+      # trusted publisher. A tag with a suffix publishes under the "next" dist-tag.
       - name: Set up Node for npm publishing
-        if: vars.NPM_PUBLISH == 'true'
         uses: actions/setup-node@v7.2.0
         with:
           node-version: 24 # trusted publishing needs npm 11.5.1 or later
       - name: Publish to npm
-        if: vars.NPM_PUBLISH == 'true'
         run: |
           tag=latest
           case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac

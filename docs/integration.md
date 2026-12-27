@@ -107,6 +107,12 @@ The formant delay comes from the stage sitting ahead of the vocoder. It is short
   record goes silent. Fade the track out as the platter speed approaches zero.
 - **Standstill with pitch lock on.** Speed 0 holds the current sound. Mute it if a stopped deck
   should be quiet.
+- **Turns.** A change of direction reads back over what was just played, about a quarter second of
+  output, so a scratch turns without a restart. Reading back past that, or past where the stream
+  started at a seek, restarts the stream there, with the crossfade.
+- **Speed is pitch with the lock off.** A platter's speed is heard as its pitch, so give it some
+  weight: a speed that steps with every pointer or jog message buzzes. The worklet eases it over
+  30 ms.
 - **Position.** `bibby_get_position` is where the output should be. For a few seconds after a
   large tempo jump the audio trails or leads it by a few milliseconds.
 - **Resyncs.** If the position error ever exceeds `drift_tol`, Bibby restarts at the right spot.

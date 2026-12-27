@@ -190,7 +190,10 @@ struct Source {
     double timeRatio = 1, pitch = 1;
     double v = 1;  // input samples per output sample, magnitude
     double q = 1;  // vocoder samples per output sample
-    int dir = 1;   // +1 forward, -1 reverse
+    int dir = 1;   // +1 forward, -1 reverse: the direction the stream reads the input
+    // +1: the resampler reads the FIFO forward. -1: it reads back over output already made, which is the stream
+    // turned round without a restart, as a record plays backwards. The direction heard is dir * rdir.
+    int rdir = 1;
     bool freeze = false;
 
     // ---- stream state ----
@@ -207,6 +210,7 @@ struct Source {
     double hsAcc = 0;        // fractional synthesis hop accumulator
     int64_t emitted = 0;     // vocoder samples moved from OLA to FIFO
     double resPos = 0;       // resampler read position, vocoder index
+    int64_t histStart = 0;   // vocoder index this stream's output starts at: reading back stops there
     double credit = 0;       // scheduler credit, in units
     // Where in its hop this engine's work starts after a prime, as a share of the hop. Engines with the same
     // settings (stems of one track) otherwise run their large units in the same call.
@@ -421,6 +425,16 @@ struct Source {
 
     // resampler
     static constexpr int resHalf = kTaps / 2;  // samples read ahead of the play position
+    // Output kept in the FIFO behind the read point, so a turn reads back over it (rdir)
+    static constexpr double kHistorySeconds = 0.25;
+    // The oldest vocoder sample still in the FIFO from this stream
+    int64_t oldestKept() const { return std::max(histStart, emitted - fifoMask); }
+    // Whether reading back can go on for `m` more output samples and still leave a crossfade's worth behind
+    bool canReadBack(int m) const
+    {
+        const double need = (m + std::max(xfade, N / 16)) * q + resHalf + 8;
+        return std::floor(resPos) - need >= (double)oldestKept();
+    }
     const SincTable *sinc = nullptr;
 
     // crossfade tail
@@ -434,7 +448,8 @@ struct Source {
     int64_t pulls = 0, resyncs = 0, stalls = 0;
 
     // ===================================================================================
-    bool init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF, int dTol, int xf);
+    bool init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF, int dTol, int xf,
+              int fftN = 0);
 
     // ===================================================================================
     void setRatios(double tr, double p, double formant = 1.0);

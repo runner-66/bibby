@@ -30,6 +30,7 @@ node.play();
 
 // Scrubbing: follow the pointer, in frames of the track. Let go with null.
 node.set({ scrubHold: 0.12 }); // or let a pointer that stops sending moves let go after 120 ms
+node.set({ scrubTime: 0.02, scrubRestart: 0.015 }); // follow the pointer closely, see "Scrub latency" below
 node.scrub(seconds * audio.sampleRate, 250);
 node.scrub(null);
 
@@ -45,7 +46,20 @@ node.addEventListener("state", ({ detail }) => {
   not slow. Messages are answered during warm-up. Pass `warmUp: false` to skip it.
 - **Channels:** a track has 1 to 8 channels. A mono track plays on every output channel. Track channels with no
   output channel are left out (`outputChannelCount`, 2 by default).
-- **Held scrub:** a held scrub always sounds at the source pitch, even with `pitchLock` off. A freeze with the lock off
-  would sound three octaves down.
+- **Scrubbing with `pitchLock` off is a record:** the speed is heard as pitch, so the platter has weight and eases
+  to the pointer's speed over 30 ms. A held scrub is silent, as a held record is. A turn reads back over what was just
+  played, so a scratch turns without restarting the stream.
+- **Held scrub with `pitchLock` on:** it keeps sounding the slice under the playhead.
+- **Scrub latency:** the playhead follows the pointer's speed, fitted to the pointer's moves (pass `at`, the pointer
+  event's `timeStamp`, to `scrub`), and closes the rest of the gap in about `scrubTime`. It never runs ahead of the
+  pointer, so it does not overshoot one that stops. With `pitchLock` on, the engine has about half a frame of audio
+  queued (`bibby_latency`, 46 ms at 44.1 kHz), made at the speed it had, so a change of scrub speed is heard that late.
+  `scrubFrame: 2` or `4` scrubs with an engine of half or a quarter of the frame, heard in about 23 or 12 ms, which
+  sounds rougher. `scrubRestart` restarts the stream at the new speed when a drag starts from rest, once waiting for
+  the queued audio would leave the sound more than this many seconds behind. Measured with pointer messages at 60 Hz,
+  a steady drag is heard 47 ms behind the pointer with the defaults and 37 ms with
+  `{ scrubTime: 0.02, scrubRestart: 0.015 }`, which starts it within 17 ms.
+- **Drift:** each state report has `drift`, how far the sound runs from `position` in frames, and `speed`, the speed
+  of the last block. The sound heard is at about `position + drift`.
 
 MIT licensed. See `LICENSE.txt`.

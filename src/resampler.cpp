@@ -54,12 +54,14 @@ void Source::captureTail(int fade)
     }
     const int need = std::min(tailCap, (int)std::ceil(fade * q) + 4);
     const int64_t start = (int64_t)std::floor(resPos);
-    const double frac = resPos - start;
+    // Read back (rdir -1), the tail runs down the FIFO from the sample above the read point
+    const double frac = rdir > 0 ? resPos - start : 1.0 - (resPos - start);
     // Pending overlap-add samples are usable while enough frames cover them.
     const float minW = (float)std::max<double>(kMinWeight, 0.25 * sumProd / std::max(1.0, hsNom));
     int n = 0;
     for (; n < need; n++) {
-        int64_t idx = start + n;
+        int64_t idx = rdir > 0 ? start + n : start + 1 - n;
+        if (rdir < 0 && (idx < oldestKept() || idx >= emitted)) break;
         if (idx < emitted) {
             const float g = lim.gain(idx);
             for (int c = 0; c < C; c++) tail2[c][n] = fifo[c][idx & fifoMask] * g;
@@ -141,7 +143,7 @@ void Source::render(float **out, int off, int m)
                     out[c][off + i] = knee ? lim.knee(y) : y;
                 }
         }
-        resPos += q;
+        resPos += rdir * q;
         if (q == 1.0 && frac != 0.0) {
             // Back at the source pitch, but reading between samples. Slide onto a whole
             // sample (at most 5000 samples, 0.2 cents), after which the output is a plain copy.

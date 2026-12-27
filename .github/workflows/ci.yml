@@ -60,10 +60,15 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: web
       - run: npm test --prefix web
+      # The package as npm would publish it, to install in another project with npm install <file>
       - name: Pack the npm package
         run: |
           node web/pack.mjs build-npm
-          npm pack ./build-npm --dry-run
+          echo "TARBALL=$(npm pack ./build-npm --silent)" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bibby-npm
+          path: ${{ env.TARBALL }}
       - name: Collect the demo page
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |

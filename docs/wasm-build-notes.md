@@ -24,10 +24,10 @@ Done:
   with the same channels and rate, and a stereo track at the context rate takes over the warm-up
   source. Most loads then skip the 15 to 25 ms create.
 - `BIBBY_WASM_MEMORY` cache option for the heap size.
-- The npm package is staged by `web/pack.mjs` (version from `CMakeLists.txt`), checked in CI, and
-  attached to each release as a tarball. `bibby@0.2.0` is on npm (published by hand). Later
-  releases publish from `release.yml` with npm trusted publishing (no token), once the repository
-  variable `NPM_PUBLISH` is `true`.
+- The npm package is staged by `web/pack.mjs` (version from `CMakeLists.txt`), packed by CI on every
+  push (the `bibby-npm` artifact), and attached to each release as a tarball. `bibby@0.2.0` is on npm
+  (published by hand). Each version tag publishes from `release.yml` with npm trusted publishing (no
+  token), which needs the package's npm settings to name this repository and `release.yml`.
 
 Still open:
 - **`bibby_create` is slow in wasm** (15 to 25 ms). `measure()` builds the whole source once to
@@ -116,6 +116,7 @@ Still open:
 - `pitchLock = 1` matches `HTMLMediaElement.preservesPitch = true`. `pitchLock = 0` must sound like
   a media element with `preservesPitch = false`: speed moves the pitch. Composer maps its
   "Preserve pitch" setting to this flag for playback and scrubbing alike.
-- A held scrub (speed 0) is always rendered with the lock on, as the demo does, because a freeze
-  with the lock off drops three octaves. Keep that rule inside the reusable worklet, so every host
-  gets it.
+- A held scrub (speed 0) with the lock on keeps sounding the slice under the playhead. With the lock
+  off the deck is a record and a held scrub is silent: the worklet fades it out, and runs no engine
+  below the slowest speed Bibby plays a record at without stretching it. Keep these rules inside the
+  reusable worklet, so every host gets them.

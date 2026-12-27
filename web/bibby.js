@@ -111,9 +111,13 @@ function defineNodeClass() {
       this.#post({ type: "seek", position });
     }
 
-    // Follow a pointer at `position` frames, or let go with null
-    scrub(position, slack = 0) {
-      this.#post({ type: "scrub", position, slack });
+    // Follow a pointer at `position` frames, or let go with null. `at` is when the pointer was there, on the
+    // performance.now() clock: a pointer event's timeStamp, or now. It is sent as context time at the speakers, so the
+    // processor can tell the pointer's speed from its moves and aim at where it will be when the sound is heard.
+    scrub(position, slack = 0, at = performance.now()) {
+      const { contextTime, performanceTime } = this.context.getOutputTimestamp();
+      const time = performanceTime > 0 && position !== null ? contextTime + (at - performanceTime) / 1000 : undefined;
+      this.#post({ type: "scrub", position, slack, time });
     }
 
     set(settings) {

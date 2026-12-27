@@ -41,6 +41,15 @@ const format = {
   gain: (v) => `${v.toFixed(1)} dB`,
 };
 
+// The pitch heard, in semitones, which the pitch slider shows. With the pitch lock off it is coupled to the speed like a
+// record's: it moves with the speed from where both were when the lock went off (or the pitch was last set), and when
+// the lock goes back on it stays where it went. Kept here, not in the slider, which would round and clamp a glide.
+let pitch = 0;
+let coupled = null; // while the pitch lock is off: { pitch, speed } where the coupling starts from
+// Octaves a speed moves the pitch by with the lock off. Bibby keeps the pitch within 3 octaves, and a speed near 0
+// (a stopped or turning platter) must not send the pitch to minus infinity.
+const octaves = (speed) => Math.log2(Math.max(Math.abs(speed), 1 / 8));
+
 let context = null;
 let node = null;
 let wasm = null; // the compiled engine, kept for a new audio context
@@ -128,6 +137,8 @@ function readSettings() {
   const settings = {};
   for (const id of sliders) settings[id] = Number($(id).value);
   for (const id of switches) settings[id] = $(id).checked;
+  // Unlocked, Bibby moves the pitch by the speed itself: it is sent without that part, so what is heard is `pitch`
+  settings.pitch = settings.pitchLock ? pitch : pitch - 12 * octaves(settings.speed);
   settings.gain = 10 ** (settings.gain / 20);
   return settings;
 }
@@ -135,7 +146,8 @@ function readSettings() {
 function updateControls() {
   $("formant").disabled = !$("formantHold").checked;
   for (const id of sliders) {
-    document.querySelector(`output[for="${id}"]`).textContent = format[id](Number($(id).value));
+    const value = id === "pitch" ? pitch : Number($(id).value);
+    document.querySelector(`output[for="${id}"]`).textContent = format[id](value);
   }
   send({ type: "settings", settings: readSettings() });
 }
@@ -383,16 +395,37 @@ $("zoomIn").addEventListener("click", () => setZoom(zoomSeconds / 1.5));
 $("zoomOut").addEventListener("click", () => setZoom(zoomSeconds * 1.5));
 setZoom(zoomSeconds);
 
+// The pitch was set by hand: with the lock off, the coupling starts over from here
+function setPitch(value) {
+  pitch = value;
+  $("pitch").value = value;
+  coupled = $("pitchLock").checked ? null : { pitch, speed: Number($("speed").value) };
+}
+
+// With the lock off the pitch follows the speed
+function followSpeed() {
+  if (!coupled) return;
+  pitch = coupled.pitch + 12 * (octaves(Number($("speed").value)) - octaves(coupled.speed));
+  $("pitch").value = pitch;
+}
+
 for (const id of [...sliders, ...switches]) $(id).addEventListener("input", updateControls);
+$("pitch").addEventListener("input", () => setPitch(Number($("pitch").value)), { capture: true });
+$("speed").addEventListener("input", followSpeed, { capture: true });
+// Lock off: the coupling starts where the pitch and speed are. Lock on: the pitch stays where the speed took it.
+$("pitchLock").addEventListener("input", () => setPitch(pitch), { capture: true });
 for (const id of sliders) {
   $(id).addEventListener("dblclick", () => {
     $(id).value = $(id).defaultValue;
+    if (id === "pitch") setPitch(Number($(id).defaultValue));
+    else if (id === "speed") followSpeed();
     updateControls();
   });
 }
 $("reset").addEventListener("click", () => {
   for (const id of sliders) $(id).value = $(id).defaultValue;
   for (const id of switches) $(id).checked = $(id).defaultChecked;
+  setPitch(Number($("pitch").defaultValue));
   updateControls();
 });
 $("play").addEventListener("click", togglePlay);

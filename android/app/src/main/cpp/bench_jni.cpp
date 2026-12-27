@@ -53,15 +53,26 @@
 
 namespace {
 
-constexpr int kQuantum = 128;        // frames per engine call, as in the browser demo
-constexpr int kBucket = 64;          // samples per stored waveform peak
-constexpr int kDecks = 4;            // decks in the live mix
-constexpr int kMaxCopies = 6;        // engines per deck, the audible one included
-constexpr double kMaxSpeed = 8;      // fastest scrub
-constexpr double kScrubTime = 0.04;  // seconds the playhead takes to close most of the gap to the finger
-constexpr double kHoldTime = 0.001;  // closer than this to the finger the platter counts as held still
-constexpr int kUnits = 14;           // scheduler units in a profile build (bibby::Profile::kUnits)
-constexpr int kSlots = 20;           // stages in a profile build (bibby::ProfSlot)
+constexpr int kQuantum = 128;    // frames per engine call, as in the browser demo
+constexpr int kBucket = 64;      // samples per stored waveform peak
+constexpr int kDecks = 4;        // decks in the live mix
+constexpr int kMaxCopies = 6;    // engines per deck, the audible one included
+constexpr double kMaxSpeed = 8;  // fastest scrub
+// The scrub follower, the same as web/bibby-processor.js (see there for why each is what it is)
+constexpr double kScrubTime = 0.04;     // seconds the playhead takes to close most of the gap to the finger
+constexpr double kHoldTime = 0.001;     // closer than this to the finger the platter counts as held still
+constexpr double kFollowTime = 0.05;    // seconds the finger's speed is followed after its last move
+constexpr double kCrawlSpeed = 0.1;     // a moving finger slower than this holds the playhead
+constexpr double kSettleDrift = 0.002;  // seconds of drift the sound may be off when the finger stops
+constexpr double kStopTime = 0.1;       // seconds with no move after which a finger has stopped
+constexpr double kFitTime = 0.06;       // seconds of moves the finger's speed is fitted to
+constexpr int kFitMoves = 16;           // at most this many of them
+constexpr double kPlatterTime = 0.03;   // with the pitch lock off, the platter's speed eases to the follower's
+constexpr double kPlatterStop = 0.02;   // slower than this, the platter counts as stopped
+constexpr double kPlatterFade = 1.5;    // times the slowest speed a record is run at, below which it fades out
+constexpr int kMoveRing = 256;          // finger moves on their way from the UI to the callback
+constexpr int kUnits = 14;              // scheduler units in a profile build (bibby::Profile::kUnits)
+constexpr int kSlots = 20;              // stages in a profile build (bibby::ProfSlot)
 
 // ---- engine variants ----
 
@@ -184,13 +195,27 @@ struct Deck {
     std::atomic<double> speed{1}, pitch{0}, formant{0}, crisp{0}, gain{0.7};
     std::atomic<bool> pitchLock{true}, formantHold{false}, limiter{false}, playing{false};
     std::atomic<double> seekRequest{-1};  // input position, or -1
-    std::atomic<int> scrubState{0};       // 0 off, 1 starting, 2 on
-    std::atomic<double> scrubRaw{0}, scrubSlack{0};
+    // Finger moves with the time they happened (seconds, steady clock), the UI writing and the callback reading
+    struct Move {
+        double position = 0, slack = 0, at = 0;
+        bool end = false;  // the finger let go
+    };
+    Move moves[kMoveRing];
+    std::atomic<uint32_t> movesWritten{0}, movesRead{0};
     std::atomic<double> downbeat{0}, bpm{0};  // bpm 0: not known
 
     // Owned by the callback
-    double position = 0, scrubTarget = 0;
+    double position = 0;
     float gate = 0;
+    int way = 1;  // the direction last played
+    // The scrub follower, as in web/bibby-processor.js
+    bool scrubbing = false;
+    double scrubTarget = 0, scrubPointer = 0, scrubVelocity = 0, scrubMovedAt = 0, scrubInterval = 1.0 / 60,
+           scrubDelay = 0, scrubStillSince = 0, platter = 0;
+    int scrubWay = 0;
+    bool scrubSettled = true;
+    double fitTimes[kFitMoves] = {}, fitTargets[kFitMoves] = {};
+    int fitCount = 0, fitNext = 0;
     bool limiterApplied = false;
 
     // For the UI
@@ -233,6 +258,71 @@ void seekDeck(Engine &e, Deck &d, double p)
     for (int k = 0; k < d.copies; k++) e.api->seek(d.sources[k], d.position);
 }
 
+// The finger's speed: least squares over its moves in the fit time before `now`
+void fitLine(Deck &d, double now)
+{
+    int n = 0;
+    double sumT = 0, sumX = 0;
+    for (int k = 0; k < d.fitCount; k++) {
+        const int i = (d.fitNext - 1 - k + kFitMoves) % kFitMoves;
+        if (now - d.fitTimes[i] > kFitTime) break;
+        n++;
+        sumT += d.fitTimes[i];
+        sumX += d.fitTargets[i];
+    }
+    if (n == 0) {
+        d.scrubVelocity = 0;
+        return;
+    }
+    const double meanT = sumT / n, meanX = sumX / n;
+    double tt = 0, tx = 0;
+    for (int k = 0; k < n; k++) {
+        const int i = (d.fitNext - 1 - k + kFitMoves) % kFitMoves;
+        tt += (d.fitTimes[i] - meanT) * (d.fitTimes[i] - meanT);
+        tx += (d.fitTimes[i] - meanT) * (d.fitTargets[i] - meanX);
+    }
+    const double limit = kMaxSpeed * d.track.rate;
+    // Moves less than a millisecond apart give no speed
+    d.scrubVelocity = tt > 1e-6 * n ? std::min(std::max(tx / tt, -limit), limit) : 0.0;
+}
+
+// One finger move, or the end of the scrub, taken by the callback at `now`
+void scrubTo(Deck &d, const Deck::Move &m, double now)
+{
+    if (m.end) {
+        d.scrubbing = false;
+        d.scrubVelocity = 0;
+        d.scrubWay = 0;
+        d.fitCount = 0;
+        return;
+    }
+    const double at = std::min(m.at, now);
+    d.scrubDelay = (d.scrubDelay + (now - at)) / 2;
+    const bool begins = !d.scrubbing;
+    if (begins) d.platter = 0;
+    const double target = clampPosition(d, m.position);
+    if (target != d.scrubPointer || begins) {
+        d.scrubStillSince = at;
+        d.scrubSettled = begins;
+    }
+    d.scrubPointer = target;
+    const double before = d.scrubTarget;
+    if (begins) d.scrubTarget = target;
+    else if (target > d.scrubTarget + m.slack) d.scrubTarget = target - m.slack;
+    else if (target < d.scrubTarget - m.slack) d.scrubTarget = target + m.slack;
+    if (!begins && d.scrubTarget != before) d.scrubWay = d.scrubTarget > before ? 1 : -1;
+    // A move long after the last one starts over from rest
+    if (begins || at - d.scrubMovedAt > kFollowTime) d.fitCount = 0;
+    if (d.fitCount > 0) d.scrubInterval = (d.scrubInterval + std::max(at - d.scrubMovedAt, 0.0)) / 2;
+    d.scrubMovedAt = at;
+    d.fitTimes[d.fitNext] = at;
+    d.fitTargets[d.fitNext] = d.scrubTarget;
+    d.fitNext = (d.fitNext + 1) % kFitMoves;
+    d.fitCount = std::min(d.fitCount + 1, kFitMoves);
+    d.scrubbing = true;
+    fitLine(d, at);
+}
+
 // One engine call of up to kQuantum frames for one deck, added to the interleaved mix
 void renderDeck(Engine &e, Deck &d, float *mix, int n)
 {
@@ -251,36 +341,72 @@ void renderDeck(Engine &e, Deck &d, float *mix, int n)
         if (!first) seekDeck(e, d, d.position);  // the limiter switches on or off only at a seek
     }
 
-    const int scrubState = d.scrubState.load();
-    const bool scrubbing = scrubState != 0;
-    if (scrubState == 1) {
-        d.scrubTarget = clampPosition(d, d.scrubRaw.load());
-        d.scrubState = 2;
-    } else if (scrubState == 2) {
-        // The finger has to move more than `slack` samples (about a pixel) before the target follows, so a wobble
-        // of the hand cannot flip the direction. Every flip would be a resync.
-        const double raw = clampPosition(d, d.scrubRaw.load()), slack = d.scrubSlack.load();
-        if (raw > d.scrubTarget + slack) d.scrubTarget = raw - slack;
-        else if (raw < d.scrubTarget - slack) d.scrubTarget = raw + slack;
+    // The finger has to move more than `slack` samples (about a pixel) before the target follows, so a wobble of
+    // the hand cannot flip the direction.
+    const double now = nowUs() / 1e6;
+    for (uint32_t r = d.movesRead.load(std::memory_order_relaxed), w = d.movesWritten.load(std::memory_order_acquire);
+         r != w; r++) {
+        scrubTo(d, d.moves[r % kMoveRing], now);
+        d.movesRead.store(r + 1, std::memory_order_release);
     }
+    const bool scrubbing = d.scrubbing;
     const bool running = d.playing.load() || scrubbing;
     if (!running && d.gate <= 0) return;
 
     double speed = d.speed.load();
     bool pitchLock = d.pitchLock.load();
     float level = running ? 1.f : 0.f;
+    bool waiting = false;  // a record too slow to run: the engine waits and the output is silent
     if (scrubbing) {
-        const double gap = d.scrubTarget - d.position;
-        if (std::fabs(gap) < kHoldTime * inRate) {
-            // Held still: the engine freezes and keeps sounding the slice under the playhead. With the pitch
-            // lock off a freeze would drop three octaves.
+        // The finger's own speed carries the playhead while it moves, and the gap closes in kScrubTime. The
+        // playhead aims at where the finger is, never ahead of it.
+        const double late = d.scrubInterval + d.scrubDelay + (double)n / e.outRate;
+        const double since = now - d.scrubMovedAt;
+        const bool following =
+            !d.scrubSettled && d.scrubVelocity != 0 && since <= std::min(late, kFollowTime + d.scrubDelay);
+        if (!following) d.scrubVelocity = 0;
+        // A finger still for kStopTime has stopped, and the playhead goes to exactly where it is
+        const bool stopped = !following && now - d.scrubStillSince >= kStopTime;
+        const double gap = clampPosition(d, stopped ? d.scrubPointer : d.scrubTarget) - d.position;
+        const double time = std::max(kScrubTime, (double)n / e.outRate);
+        const double pulled =
+            std::min(std::max(d.scrubVelocity / inRate + gap / (inRate * time), -kMaxSpeed), kMaxSpeed);
+        // Past the finger in the way it moves, the playhead slows down to a hold rather than turn back
+        const bool passed = !stopped && d.scrubWay != 0 && (pulled > 0 ? 1 : pulled < 0 ? -1 : 0) == -d.scrubWay;
+        bibby_stats stats{};
+        e.api->getStats(d.sources[0], &stats);
+        const bool off = std::fabs(gap) >= kHoldTime * inRate || std::fabs(stats.drift) >= kSettleDrift * inRate;
+        if (stopped && !d.scrubSettled) {
+            // Once the finger stops after moving, the stream restarts exactly there if what is heard is not there
+            if (off) seekDeck(e, d, d.scrubPointer);
+            d.scrubTarget = d.scrubPointer;
+            d.scrubSettled = true;
+            d.fitCount = 0;
             speed = 0;
-            pitchLock = true;
+        } else if ((following ? std::fabs(pulled) < kCrawlSpeed : std::fabs(gap) < kHoldTime * inRate) || passed) {
+            // Held still. With the pitch lock on, the engine freezes and keeps sounding the slice under the
+            // playhead. With it off the deck is a record, and a held record is silent.
+            speed = 0;
         } else {
-            speed = std::min(std::max(gap / (inRate * kScrubTime), -kMaxSpeed), kMaxSpeed);
+            speed = pulled;
         }
         level = 1.f;
+        if (!pitchLock) {
+            // A record: its speed is heard as pitch, so the platter has weight and eases to the follower's speed.
+            // Below the slowest speed Bibby plays a record at without stretching it, it fades out and then waits.
+            if (d.scrubSettled && speed == 0) d.platter = 0;
+            d.platter += (speed - d.platter) * (1 - std::exp(-(double)n / e.outRate / kPlatterTime));
+            const double slowest =
+                std::max(kPlatterStop, 1 / (8 * std::pow(2.0, d.pitch.load() / 12) * (inRate / e.outRate)));
+            const bool slow = std::fabs(d.platter) < slowest;
+            const int sign = d.platter > 0 ? 1 : d.platter < 0 ? -1 : d.way;
+            speed = slow ? sign * slowest : d.platter;
+            level = std::fabs(d.platter) < slowest * kPlatterFade ? 0.f : 1.f;
+            waiting = slow && d.gate == 0;
+        }
     }
+    if (waiting) return;
+    if (speed != 0) d.way = speed > 0 ? 1 : -1;
     for (int k = 0; k < d.copies; k++) {
         a.setDeck(d.sources[k], speed, pitchLock, d.pitch.load(), d.formantHold.load(), d.formant.load());
         a.setCrisp(d.sources[k], d.crisp.load());
@@ -480,7 +606,8 @@ std::string openEngine(Engine &e, int bursts, int variant, int copies)
         }
         d.limiterApplied = false;
         d.gate = 0;
-        d.scrubState = 0;
+        d.scrubbing = false;
+        d.movesRead = d.movesWritten.load();
         d.seekRequest = -1;
         d.fftSize = a->fftSize(d.sources[0]);
         seekDeck(e, d, d.positionOut.load());
@@ -941,26 +1068,30 @@ JNIEXPORT void JNICALL Java_app_bibby_bench_Native_seek(JNIEnv *, jclass, jint d
     if (Deck *d = deckAt(deck)) d->seekRequest = position;
 }
 
+// A finger move for the callback, stamped with when it came. A full ring drops the move, never the end.
+void sendMove(Deck &d, Deck::Move m)
+{
+    m.at = nowUs() / 1e6;
+    const uint32_t w = d.movesWritten.load(std::memory_order_relaxed);
+    if (w - d.movesRead.load(std::memory_order_acquire) >= (uint32_t)kMoveRing - (m.end ? 0u : 1u)) return;
+    d.moves[w % kMoveRing] = m;
+    d.movesWritten.store(w + 1, std::memory_order_release);
+}
+
 JNIEXPORT void JNICALL Java_app_bibby_bench_Native_scrubBegin(JNIEnv *, jclass, jint deck, jdouble position)
 {
-    if (Deck *d = deckAt(deck)) {
-        d->scrubRaw = position;
-        d->scrubState = 1;
-    }
+    if (Deck *d = deckAt(deck)) sendMove(*d, {position, 0, 0, false});
 }
 
 JNIEXPORT void JNICALL Java_app_bibby_bench_Native_scrubMove(JNIEnv *, jclass, jint deck, jdouble position,
                                                              jdouble slack)
 {
-    if (Deck *d = deckAt(deck)) {
-        d->scrubSlack = slack;
-        d->scrubRaw = position;
-    }
+    if (Deck *d = deckAt(deck)) sendMove(*d, {position, slack, 0, false});
 }
 
 JNIEXPORT void JNICALL Java_app_bibby_bench_Native_scrubEnd(JNIEnv *, jclass, jint deck)
 {
-    if (Deck *d = deckAt(deck)) d->scrubState = 0;
+    if (Deck *d = deckAt(deck)) sendMove(*d, {0, 0, 0, true});
 }
 
 // Beat grid of a deck: where its first downbeat is, in samples, and its tempo (0 when not known)

@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 cmake_minimum_required(VERSION 3.16)
-project(bibby VERSION 0.2.1 LANGUAGES CXX)
+project(bibby VERSION 0.3.0 LANGUAGES CXX)
 
 # One source tree for every target:
 #   desktop:  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -134,9 +134,9 @@ if(BIBBY_TOOLS AND NOT IOS AND NOT EMSCRIPTEN)
 endif()
 
 if(EMSCRIPTEN)
-  # Fixed wasm heap, in bytes. One stereo source at 44.1 kHz takes 1.9 MB (bibby_memory_size), at 96 kHz 3.6 MB.
+  # Fixed wasm heap, in bytes. One stereo source at 44.1 kHz takes 2.9 MB (bibby_memory_size), at 96 kHz 5.6 MB.
   set(BIBBY_WASM_MEMORY 33554432 CACHE STRING "Fixed heap size of the wasm modules, in bytes")
-  set(BIBBY_WASM_API _bibby_create,_bibby_destroy,_bibby_memory_size,_bibby_set_ratios,_bibby_set_deck,_bibby_set_crisp,_bibby_set_limiter,_bibby_process,_bibby_get_position,_bibby_seek,_bibby_seek_cut,_bibby_latency,_bibby_fft_size,_bibby_get_stats)
+  set(BIBBY_WASM_API _bibby_create,_bibby_create_frame,_bibby_destroy,_bibby_memory_size,_bibby_set_ratios,_bibby_set_deck,_bibby_set_crisp,_bibby_set_limiter,_bibby_process,_bibby_get_position,_bibby_seek,_bibby_seek_cut,_bibby_latency,_bibby_fft_size,_bibby_get_stats)
 
   # The engine with its C API and nothing else. The host supplies a fill function pointer from inside the module, so
   # the input has to live in the wasm heap: fine for short clips, not for a song. For an AudioWorklet that plays
