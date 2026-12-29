@@ -65,7 +65,8 @@ float *web_output(int channel) { return outputs[channel]; }
 
 double web_process(bibby_source *s, int frames) { return bibby_process(s, outputs, frames < kBlock ? frames : kBlock); }
 
-// 0: resyncs, 1: stalls, 2: fill calls, 3: analysis frames since the last seek, 4: drift (bibby_stats.drift)
+// 0: resyncs, 1: stalls, 2: fill calls, 3: analysis frames since the last seek, 4: where the sound is, minus the
+// position (bibby_stats.heard), 5: turns (bibby_stats.turns)
 double web_stat(const bibby_source *s, int which)
 {
     bibby_stats stats;
@@ -76,7 +77,8 @@ double web_stat(const bibby_source *s, int which)
     case 1: return (double)stats.stalls;
     case 2: return (double)stats.pulls;
     case 3: return (double)stats.frames;
-    case 4: return stats.drift;
+    case 4: return stats.heard;
+    case 5: return (double)stats.turns;
     default: return 0;
     }
 }

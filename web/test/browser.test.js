@@ -99,14 +99,14 @@ test("loads a file and plays it", async () => {
 });
 
 test("applies settings while playing", async () => {
-  for (const id of ["formantHold", "limiter"]) await page.check(`#${id}`);
+  await page.check("#formantHold");
   for (const [id, value] of [["speed", "-1"], ["pitch", "7"], ["formant", "3"], ["crisp", "1"]]) {
     await page.fill(`#${id}`, value);
   }
   assert.equal(await page.textContent('output[for="pitch"]'), "+7.0 st");
   await page.click("#reset");
   assert.equal(await page.inputValue("#speed"), "1");
-  assert.equal(await page.isChecked("#limiter"), false);
+  assert.equal(await page.isChecked("#formantHold"), false);
 });
 
 test("with the pitch lock off the pitch follows the speed, and stays where it went when the lock goes on", async () => {

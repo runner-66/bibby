@@ -52,8 +52,7 @@ void Source::lowInit()
     lP = ((lT + lD - 1) / lD + 7) / 8 * 8;
     lG.assign(lD * lP, 0.f);
     lBlk.assign(C, kLowBlk);
-    for (auto *vec : {&eNorm, &eHbNorm, &ePeak}) vec->assign(kLowBlk, 0.f);
-    eMasked.assign(kLowBlk, 0);
+    for (auto *vec : {&eNorm, &eHbNorm}) vec->assign(kLowBlk, 0.f);
     lBlkX.assign(kLowBlk / lD + lP + 1, 0.f);
     for (int fp = 0; fp < lD; fp++)
         for (int t = 0; t < lP; t++)
@@ -65,7 +64,7 @@ void Source::lowInit()
     lFrame.assign(C, lM);
     lXr.assign(C, lNB);
     lXi.assign(C, lNB);
-    for (auto *vec : {&lMag, &lPh, &lPhPrev, &lOmega, &lPhs, &lRotc, &lRots, &lPeakTh, &lYr, &lYi})
+    for (auto *vec : {&lMag, &lPh, &lPhPrev, &lOmega, &lOmegaKeep, &lPhs, &lRotc, &lRots, &lPeakTh, &lYr, &lYi})
         vec->assign(lNB, 0.f);
     lOut.assign(lM, 0.f);
     lTh.assign(lNB, 0.f);
@@ -203,6 +202,7 @@ void Source::lowAnalyse()
 {
     BIBBY_PROF(P_LOW);
     const int64_t mc = floorDiv(feRd - H2, lD);
+    lMc = mc;
     for (int t = 0; t < lM; t++) {
         const int64_t m = mc - lM / 2 + t;
         for (int c = 0; c < C; c++) chTmp[c] = lDec[c][m & (kDecRing - 1)];
@@ -234,23 +234,27 @@ void Source::lowFrameAt(double u, Vec2<float> &Xr_, Vec2<float> &Xi_)
         const int i = (t + lM / 2) & (lM - 1);
         for (int c = 0; c < C; c++) lFrame[c][i] = chTmp[c] * lWa[t];
     }
-    const double eps = u - mc;  // advance by eps: bin j turns by +2 pi j eps / lM
-    const double a = kTwoPi * eps / lM, cr = std::cos(a), ci = std::sin(a);
     for (int c = 0; c < C; c++) {
-        float *xr = Xr_[c].data(), *xi = Xi_[c].data();
-        lFft.forward(lFrame[c].data(), xr, xi);
-        if (eps == 0) continue;
-        double wr = 1, wi = 0;
-        for (int j = 1; j < lNB; j++) {
-            const double t = wr * cr - wi * ci;
-            wi = wr * ci + wi * cr;
-            wr = t;
-            const float re = (float)(xr[j] * wr - xi[j] * wi), im = (float)(xr[j] * wi + xi[j] * wr);
-            xr[j] = re;
-            xi[j] = im;
-        }
-        xi[lNB - 1] = 0.f;
+        lFft.forward(lFrame[c].data(), Xr_[c].data(), Xi_[c].data());
+        lowShift(Xr_[c].data(), Xi_[c].data(), u - (double)mc);
     }
+}
+
+void Source::lowShift(float *xr, float *xi, double eps) const
+{
+    if (eps == 0) return;
+    // Advance by eps: bin j turns by +2 pi j eps / lM
+    const double a = kTwoPi * eps / lM, cr = std::cos(a), ci = std::sin(a);
+    double wr = 1, wi = 0;
+    for (int j = 1; j < lNB; j++) {
+        const double t = wr * cr - wi * ci;
+        wi = wr * ci + wi * cr;
+        wr = t;
+        const float re = (float)(xr[j] * wr - xi[j] * wi), im = (float)(xr[j] * wi + xi[j] * wr);
+        xr[j] = re;
+        xi[j] = im;
+    }
+    xi[lNB - 1] = 0.f;
 }
 
 void Source::kickScan()
@@ -388,13 +392,21 @@ void Source::kickFrame()
 void Source::lowPolar()
 {
     BIBBY_PROF(P_LOW);
-    const int HaL = Ha / lD;
+    // Low-rate samples since lPhPrev's frame. Frames sit on the low rate's grid (lowAnalyse), so this is how far
+    // apart the two are, a whole number even when the input between them is not a multiple of lD (follow mode).
+    // Divided by phSpan / lD instead, every frequency is off by up to half a low-rate sample's phase per hop,
+    // differently in each bin of a partial, which a held frame turns into a slow fade.
+    const double HaL =
+        lMcPrev != kNoFrame && lMc > lMcPrev ? (double)(lMc - lMcPrev) : (phSpan > 0 ? phSpan : Ha) / (double)lD;
     const double expect = kTwoPi * HaL / lM;
     const float *xr = lXmr[0].data(), *xi = lXmi[0].data();
     float *__restrict om = lOmega.data();
+    if (keepOmega) std::memcpy(lOmegaKeep.data(), om, sizeof(float) * lNB);
     polar(lNB, xr, xi, lPhPrev.data(), expect, lMag.data(), lPh.data(), om);
     const double binW = kTwoPi / lM, invH = 1.0 / HaL;
-    for (int j = 0; j < lNB; j++) om[j] = (float)(binW * j + om[j] * invH);  // radians per low-rate sample
+    if (keepOmega) std::memcpy(om, lOmegaKeep.data(), sizeof(float) * lNB);  // see unitPolar
+    else
+        for (int j = 0; j < lNB; j++) om[j] = (float)(binW * j + om[j] * invH);  // radians per low-rate sample
     lOmega[0] = 0.f;
 }
 

@@ -38,30 +38,28 @@ const QUANTUM = 128;
 const MAX_SPEED = 8;
 const FOLLOW_TIME = 0.05; // seconds the pointer's speed is followed after its last move
 const CRAWL_SPEED = 0.1; // a moving pointer slower than this holds the playhead: Bibby stretches no further than 10 times
-const SETTLE_DRIFT = 0.002; // seconds of drift the sound may be off when the pointer stops, before it restarts there
 const STOP_TIME = 0.1; // seconds with no move after which a pointer has stopped, not just paused between two pixels
 const FIT_TIME = 0.06; // seconds of pointer moves the pointer's speed is fitted to
-const SMALL_FIT_TIME = 0.035; // the same with a small scrub frame: its quicker speed changes need a quicker fit
 const FIT_MOVES = 16; // at most this many of them
-const RESTART_GAP = 0.025; // seconds between two restarts of a scrub, so a fast drag does not become a run of fades
 // With the pitch lock off a scrub is a record, and its speed is heard as pitch. The platter's speed eases towards the
 // follower's over this long, as a platter with weight would: the follower steps its speed at every pointer move, a
 // ripple at the pointer's rate that would be heard as a buzz of falling pitch sweeps.
 const PLATTER_TIME = 0.03;
 const PLATTER_STOP = 0.02; // slower than this, the platter counts as stopped
 const PLATTER_FADE = 1.5; // times the slowest speed a record is run at, below which it fades out
+const FOLLOW_AIM = 0.5; // pitch lock on: message intervals a moving playhead aims behind the pointer
 const HOLD_TIME = 0.001; // closer than this to the pointer (seconds of audio), the platter counts as held still
 const FADE_TIME = 0.005; // fades for play, pause, a held platter and the end of a scrub
-const XFADE = 512; // samples of crossfade, so seeks and limiter changes do not click
+const XFADE = 512; // samples of crossfade, so seeks do not click
 const WARM_BLOCKS = 24; // blocks rendered per warm-up setting
 const WARM_BLOCKS_PER_QUANTUM = 4;
-// speed, pitch lock, pitch, formant hold, formant, crisp, limiter: every path of the engine
+// speed, pitch lock, pitch, formant hold, formant, crisp: every path of the engine
 const WARM_DECKS = [
-  [1, true, 0, false, 0, 0, 0],
-  [0.8, true, 3, true, 0, 1, 0.98],
-  [-1.3, true, -5, true, 4, 0.5, 0],
-  [0, true, 0, false, 0, 0, 0],
-  [2.5, false, 0, false, 0, 0, 0],
+  [1, true, 0, false, 0, 0],
+  [0.8, true, 3, true, 0, 1],
+  [-1.3, true, -5, true, 4, 0.5],
+  [0, true, 0, false, 0, 0],
+  [2.5, false, 0, false, 0, 0],
 ];
 
 class BibbyProcessor extends AudioWorkletProcessor {
@@ -83,32 +81,30 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.state = {
       type: "state",
       position: 0,
-      drift: 0,
+      heard: 0,
       speed: 0,
       time: 0,
       playing: false,
       scrubbing: false,
       peak: 0,
       latency: 0,
+      fftSize: 0,
       resyncs: 0,
+      turns: 0,
       stalls: 0,
       handled: 0,
     };
     this.handled = 0; // messages taken from the port, so the host can tell which of its commands a report follows
 
-    this.source = 0; // the engine in use: playSource, or scrubSource while scrubbing
-    this.playSource = 0;
-    // An engine with a smaller frame for scrubbing (settings.scrubFrame), and the frame divisor it was made with
-    this.scrubSource = 0;
-    this.scrubSourceFrame = 1;
-    this.fitTime = FIT_TIME;
-    this.sourceChannels = 0; // what playSource was made for, so a like track can reuse it
+    this.source = 0;
+    this.sourceChannels = 0; // what the source was made for, so a like track can reuse it
     this.sourceRate = 0;
+    this.sourceFft = 0; // the fftSize setting the source was made for
     this.track = null;
     this.rate = sampleRate; // of the track
     this.length = 0;
     this.position = 0;
-    this.way = 1; // the direction the engine last played, for the sign of the drift
+    this.way = 1; // the direction the engine last played, which a record too slow to run keeps
     this.speed = 0; // the speed set for the last block
     this.platter = 0; // the platter's speed while a scrub with the pitch lock off eases it, see PLATTER_TIME
     this.playing = false;
@@ -128,12 +124,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.scrubWay = 0; // the direction the pointer last moved, -1, 0 or 1
     this.scrubPointer = 0; // where the pointer last was, without the slack
     this.scrubStillSince = 0; // context time the pointer was last somewhere else
-    this.scrubSettled = true; // the stream was restarted where the pointer stopped
-    // The speed the audio queued in the engine was made at, or null when the next block primes it. A scrub that
-    // moves on from it by more than settings.scrubRestart allows restarts the stream, see restartOnJump.
-    this.chaseFrom = null;
-    this.restartAt = Number.NEGATIVE_INFINITY;
-    this.heldSince = Number.NEGATIVE_INFINITY; // context time the scrub came to rest, Infinity while it moves
+    this.scrubSettled = true; // the playhead was sent to where the pointer stopped
     this.gate = 0;
     this.peak = 0;
     this.sinceReport = 0;
@@ -144,19 +135,16 @@ class BibbyProcessor extends AudioWorkletProcessor {
       formantHold: false,
       formant: 0,
       crisp: 0,
-      limiter: false,
       gain: 1,
       loop: false,
       // Seconds a scrub lasts with no new message before it ends as if released. 0: until released.
       scrubHold: 0,
       // Seconds the playhead takes to close most of the gap to the pointer
       scrubTime: 0.04,
-      // Scrub with an engine whose frame is this many times smaller: 1, 2 or 4. With the pitch lock on, a change of
-      // scrub speed is heard after half a frame, about 46 ms at 1. A smaller frame is heard sooner and sounds rougher.
-      scrubFrame: 1,
-      // With pitch lock, seconds of track the heard sound may fall behind when a scrub starts moving from rest before
-      // the stream restarts at the new speed instead of catching up. 0: always catch up.
-      scrubRestart: 0,
+      // The engine's FFT frame: 0 for the default (4096 at 44.1 or 48 kHz), or a power of two from 512 up to it. With
+      // the pitch lock on the sound trails the playhead by about half a frame: a smaller one is heard sooner and sounds
+      // rougher, low voices and bass most.
+      fftSize: 0,
       // Seconds between state reports
       reportInterval: 1 / 60,
     };
@@ -185,8 +173,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.track = warm.track;
     for (let n = 0; n < WARM_BLOCKS_PER_QUANTUM && warm.deck < WARM_DECKS.length; n++) {
       if (warm.block === 0) {
-        const [speed, lock, pitch, hold, formant, crisp, limiter] = WARM_DECKS[warm.deck];
-        this.wasm.bibby_set_limiter(warm.source, limiter);
+        const [speed, lock, pitch, hold, formant, crisp] = WARM_DECKS[warm.deck];
         this.wasm.bibby_seek(warm.source, warm.track[0].length / 2);
         this.wasm.bibby_set_deck(warm.source, speed, lock, pitch, hold, formant);
         this.wasm.bibby_set_crisp(warm.source, crisp);
@@ -218,20 +205,10 @@ class BibbyProcessor extends AudioWorkletProcessor {
         this.drop();
         this.port.postMessage({ type: "dropped", id: message.id });
         break;
-      case "settings": {
-        const limiterChanged =
-          message.settings.limiter !== undefined && message.settings.limiter !== this.settings.limiter;
-        const frameChanged =
-          message.settings.scrubFrame !== undefined && message.settings.scrubFrame !== this.settings.scrubFrame;
+      case "settings":
         Object.assign(this.settings, message.settings);
-        if (frameChanged && this.track && this.scrubTarget === null) this.makeScrubSource();
-        // The limiter switches on or off only at a seek
-        if (limiterChanged && this.source) {
-          this.applyLimiter();
-          this.seek(this.position);
-        }
+        if (this.track && this.settings.fftSize !== this.sourceFft) this.remake();
         break;
-      }
       case "play":
         if (this.atEnd()) this.seek(this.settings.speed < 0 ? this.length - 1 : 0);
         this.playing = true;
@@ -259,33 +236,30 @@ class BibbyProcessor extends AudioWorkletProcessor {
       return;
     }
     let source = 0;
-    if (this.playSource && this.sourceChannels === channels.length && this.sourceRate === rate) {
-      source = this.playSource;
-      this.playSource = 0;
-    } else if (this.warm && channels.length === 2 && rate === sampleRate) {
+    const fft = this.settings.fftSize;
+    if (this.source && this.sourceChannels === channels.length && this.sourceRate === rate && this.sourceFft === fft) {
+      source = this.source;
+      this.source = 0;
+    } else if (this.warm && channels.length === 2 && rate === sampleRate && !fft) {
       source = this.warm.source;
       this.warm.source = 0;
     }
     this.endWarmUp(false);
     this.drop();
-    source ||= this.wasm.web_create(channels.length, rate, sampleRate, XFADE, 0);
+    source ||= this.create(channels.length, rate, fft);
     if (!source) {
       fail(`Bibby could not start ${channels.length} channels at ${rate} Hz into ${sampleRate} Hz.`);
       return;
     }
     this.source = source;
-    this.playSource = source;
-    this.fitTime = FIT_TIME;
     this.sourceChannels = channels.length;
     this.sourceRate = rate;
+    this.sourceFft = fft;
     this.track = channels;
     this.rate = rate;
     this.length = channels[0].length;
-    this.makeScrubSource();
-    this.applyLimiter();
     this.position = this.clamp(position);
     this.wasm.bibby_seek_cut(source, this.position);
-    this.chaseFrom = null;
     this.port.postMessage({
       type: "ready",
       id,
@@ -296,14 +270,20 @@ class BibbyProcessor extends AudioWorkletProcessor {
     });
   }
 
+  // A source of `fft` frames, or of the default where the engine refuses that size (above its default for this rate)
+  create(channels, rate, fft) {
+    return (
+      this.wasm.web_create(channels, rate, sampleRate, XFADE, fft) ||
+      this.wasm.web_create(channels, rate, sampleRate, XFADE, 0)
+    );
+  }
+
   drop() {
-    if (this.playSource) this.wasm.bibby_destroy(this.playSource);
-    if (this.scrubSource) this.wasm.bibby_destroy(this.scrubSource);
+    if (this.source) this.wasm.bibby_destroy(this.source);
     this.source = 0;
-    this.playSource = 0;
-    this.scrubSource = 0;
     this.sourceChannels = 0;
     this.sourceRate = 0;
+    this.sourceFft = 0;
     this.track = null;
     this.length = 0;
     this.position = 0;
@@ -312,36 +292,22 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.gate = 0;
   }
 
-  applyLimiter() {
-    const ceiling = this.settings.limiter ? 0.98 : 0;
-    this.wasm.bibby_set_limiter(this.playSource, ceiling);
-    if (this.scrubSource) this.wasm.bibby_set_limiter(this.scrubSource, ceiling);
+  // Remakes the source for settings.fftSize and carries on where the sound is. Takes 15 to 25 ms of this thread, like
+  // any source, and is heard as a cut.
+  remake() {
+    const made = this.create(this.track.length, this.rate, this.settings.fftSize);
+    if (!made) return;
+    const heard = this.heard();
+    this.wasm.bibby_destroy(this.source);
+    this.source = made;
+    this.sourceFft = this.settings.fftSize;
+    this.wasm.bibby_seek_cut(made, heard);
+    this.position = this.wasm.bibby_get_position(made);
   }
 
-  // Makes the scrub engine for settings.scrubFrame, or drops it at 1. Takes 15 to 25 ms of this thread, like any
-  // engine, so it is made with the track and when the setting changes, not when a scrub starts.
-  makeScrubSource() {
-    const frame = [2, 4].includes(this.settings.scrubFrame) ? this.settings.scrubFrame : 1;
-    if (this.scrubSource && this.scrubSourceFrame === frame) return;
-    if (this.scrubSource) this.wasm.bibby_destroy(this.scrubSource);
-    this.scrubSource = 0;
-    this.scrubSourceFrame = 1;
-    if (frame === 1) return;
-    const size = Math.max(this.wasm.bibby_fft_size(this.playSource) / frame, 512);
-    this.scrubSource = this.wasm.web_create(this.track.length, this.rate, sampleRate, XFADE, size);
-    if (!this.scrubSource) return;
-    this.scrubSourceFrame = frame;
-    this.wasm.bibby_set_limiter(this.scrubSource, this.settings.limiter ? 0.98 : 0);
-  }
-
-  // Switches the engine in use, starting the other one where the output is. Scrubs start and end in the fades of a
-  // paused deck, so a cut is not heard there.
-  useSource(source) {
-    if (!source || source === this.source) return;
-    this.source = source;
-    this.fitTime = source === this.scrubSource ? SMALL_FIT_TIME : FIT_TIME;
-    this.wasm.bibby_seek_cut(source, this.position);
-    this.chaseFrom = null;
+  // Track frame of the sound, measured from the frames the output is made of (bibby_stats.heard)
+  heard() {
+    return this.position + this.wasm.web_stat(this.source, 4);
   }
 
   // The pointer has to move more than `slack` frames (about a pixel) before the target follows. A wobble of the
@@ -352,7 +318,6 @@ class BibbyProcessor extends AudioWorkletProcessor {
   scrub(position, slack, time) {
     if (position === null) {
       this.scrubTarget = null;
-      this.useSource(this.playSource);
       this.scrubVelocity = 0;
       this.scrubWay = 0;
       this.fitCount = 0;
@@ -360,10 +325,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     }
     const at = Number.isFinite(time) ? Math.min(time, currentTime) : currentTime;
     this.scrubDelay = (this.scrubDelay + (currentTime - at)) / 2;
-    if (this.scrubTarget === null) {
-      this.useSource(this.scrubSource);
-      this.platter = 0;
-    }
+    if (this.scrubTarget === null) this.platter = 0;
     const target = this.clamp(position);
     if (target !== this.scrubPointer || this.scrubTarget === null) {
       this.scrubStillSince = at;
@@ -392,7 +354,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     let n = 0, sumT = 0, sumX = 0;
     for (let k = 0; k < this.fitCount; k++) {
       const i = (this.fitNext - 1 - k + FIT_MOVES) % FIT_MOVES;
-      if (now - this.fitTimes[i] > this.fitTime) break;
+      if (now - this.fitTimes[i] > FIT_TIME) break;
       n++;
       sumT += this.fitTimes[i];
       sumX += this.fitTargets[i];
@@ -417,30 +379,6 @@ class BibbyProcessor extends AudioWorkletProcessor {
     if (!this.source) return;
     this.position = this.clamp(position);
     this.wasm.bibby_seek(this.source, this.position);
-    this.chaseFrom = null;
-  }
-
-  // With pitch lock, the engine has about bibby_latency of audio queued, made at the speed it had. A new speed is
-  // heard only once that has played, and the position then takes seconds to catch up. A restart starts the stream
-  // over at the position the output should be at, at the new speed, and is heard within a block. But it starts the
-  // vocoder's phases over too, and the fade between two streams with unrelated phases dips the level: restarts a few
-  // times a second during a drag sounded like a trill. So only a drag that starts from rest (held for STOP_TIME)
-  // restarts, where the queued audio is the held sound and waiting for it is most heard. Speed changes during the
-  // drag are caught up. A change of direction is a turn, which the engine makes by reading back over what it played.
-  restartOnJump(speed, pitchLock) {
-    const from = this.chaseFrom;
-    this.chaseFrom ??= speed;
-    if (from === null || speed === from) return;
-    if (!pitchLock || speed === 0 || (from !== 0 && Math.sign(speed) !== Math.sign(from))) {
-      this.chaseFrom = speed;
-      return;
-    }
-    if (from !== 0 || currentTime - this.heldSince < STOP_TIME) return;
-    const behind = (Math.abs(speed - from) * this.wasm.bibby_latency(this.source)) / sampleRate;
-    if (behind <= this.settings.scrubRestart || currentTime - this.restartAt < RESTART_GAP) return;
-    this.seek(this.position);
-    this.chaseFrom = speed;
-    this.restartAt = currentTime;
   }
 
   atEnd() {
@@ -471,7 +409,6 @@ class BibbyProcessor extends AudioWorkletProcessor {
     // A scrub with no news for scrubHold seconds ends as if it were released
     if (this.scrubTarget !== null && s.scrubHold > 0 && currentTime - this.scrubAt >= s.scrubHold) {
       this.scrubTarget = null;
-      this.useSource(this.playSource);
     }
     const scrubbing = this.scrubTarget !== null;
     const running = this.source && (this.playing || scrubbing);
@@ -498,25 +435,37 @@ class BibbyProcessor extends AudioWorkletProcessor {
       if (!following) this.scrubVelocity = 0;
       // A pointer still for STOP_TIME has stopped, and the playhead goes to exactly where it is, not a slack short
       const stopped = !following && currentTime - this.scrubStillSince >= STOP_TIME;
-      const aim = stopped ? this.scrubPointer : this.scrubTarget;
+      // With the pitch lock on the sound replays the playhead's path a latency late (Bibby's follow mode), so the
+      // playhead must not run on past the pointer between its moves and come back: it never passes the pointer's last
+      // position. Aimed right at a moving pointer it would reach that position before the next move and stop and go at
+      // the pointer's rate; aimed half a message interval behind, it rarely does, and moves as smoothly as a whole
+      // interval behind (0.13 against 0.12 of speed change per quantum, 0.41 aimed at the pointer) for 10 ms less lag.
+      const lag = pitchLock && following ? this.scrubVelocity * late * FOLLOW_AIM : 0;
+      const aim = stopped ? this.scrubPointer : this.scrubTarget - lag;
       const gap = this.clamp(aim) - this.position;
       const time = Math.max(s.scrubTime, QUANTUM / sampleRate);
       let pulled = Math.min(Math.max(this.scrubVelocity / this.rate + gap / (this.rate * time), -MAX_SPEED), MAX_SPEED);
+      if (pitchLock) {
+        // No faster than lands exactly on the pointer within this quantum
+        const last = this.clamp(stopped ? this.scrubPointer : this.scrubTarget);
+        const room = (last - this.position) / ((this.rate * QUANTUM) / sampleRate);
+        if (pulled > 0) pulled = Math.min(pulled, Math.max(room, 0));
+        else if (pulled < 0) pulled = Math.max(pulled, Math.min(room, 0));
+      }
       // Past the pointer in the way it moves, the playhead slows down to a hold rather than turn back: a turn the
       // pointer did not make is heard as a wobble. It gets no further past than about scrubTime at the pointer's speed.
       const passed = !stopped && this.scrubWay !== 0 && Math.sign(pulled) === -this.scrubWay;
-      // Once the pointer stops after moving, the stream restarts exactly there if what is heard is not there yet: the
-      // playhead stopped off the pointer, or the vocoder is still catching up the drag's speed changes. One fade,
-      // where the playhead stops anyway.
-      const drift = this.wasm.web_stat(this.source, 4);
-      const off = Math.abs(gap) >= HOLD_TIME * this.rate || Math.abs(drift) >= SETTLE_DRIFT * this.rate;
+      // Once the pointer stops after moving, the playhead has to end up exactly there. With the pitch lock on it glides
+      // the rest of the way, to the last half sample, and the sound follows it there. A record (the lock off) restarts
+      // there if it stopped off the pointer: one fade, where the record is silent anyway.
+      const near = Math.abs(gap) < (pitchLock && stopped ? 0.5 : HOLD_TIME * this.rate);
       if (stopped && !this.scrubSettled) {
-        if (off) this.seek(this.scrubPointer);
+        if (!pitchLock && !near) this.seek(this.scrubPointer);
         this.scrubTarget = this.scrubPointer;
         this.scrubSettled = true;
         this.fitCount = 0;
-        speed = 0;
-      } else if ((following ? Math.abs(pulled) < CRAWL_SPEED : Math.abs(gap) < HOLD_TIME * this.rate) || passed) {
+        speed = pitchLock && !near ? pulled : 0;
+      } else if ((following ? Math.abs(pulled) < CRAWL_SPEED : near) || passed) {
         // Held still. With the pitch lock on, Bibby freezes and keeps sounding the slice under the playhead. With it
         // off the deck is a record, and a held record is silent: the level fades out, and the pitch lock is not
         // switched on, which would move the position the stream reports.
@@ -526,7 +475,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
       }
       level = 1;
       if (!pitchLock) {
-        // A settled scrub stops the platter at once: the stream was just restarted where the pointer is
+        // A settled scrub stops the platter at once: the stream was just restarted where the pointer is, or is there
         this.platter = this.scrubSettled && speed === 0 ? 0 : this.platter;
         this.platter += (speed - this.platter) * (1 - Math.exp(-QUANTUM / sampleRate / PLATTER_TIME));
         // Bibby keeps the pitch within 3 octaves of the source. A slower record would be stretched instead, and at
@@ -539,11 +488,6 @@ class BibbyProcessor extends AudioWorkletProcessor {
         level = Math.abs(this.platter) < slowest * PLATTER_FADE ? 0 : 1;
         waiting = slow && this.gate === 0;
       }
-      if (s.scrubRestart > 0) this.restartOnJump(speed, pitchLock);
-      if (speed !== 0) this.heldSince = Infinity;
-      else if (this.heldSince === Infinity) this.heldSince = currentTime;
-    } else {
-      this.chaseFrom = speed;
     }
 
     if (waiting) {
@@ -580,7 +524,9 @@ class BibbyProcessor extends AudioWorkletProcessor {
     }
 
     if (!scrubbing && this.playing) {
-      const past = speed > 0 ? this.position >= this.length : speed < 0 && this.position <= 0;
+      // The end is where the sound reaches it: the playhead gets there a latency earlier with the pitch lock on
+      const heard = this.heard();
+      const past = speed > 0 ? heard >= this.length : speed < 0 && heard <= 0;
       if (past && s.loop) this.seek(speed > 0 ? 0 : this.length - 1);
       else if (past) {
         this.playing = false;
@@ -595,15 +541,17 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.sinceReport = 0;
     const state = this.state;
     state.position = this.position;
-    // The vocoder runs this far from `position` along the track: what is heard is about position + drift
-    state.drift = this.way * this.wasm.web_stat(this.source, 4);
+    // Where the sound is, measured from the frames the output is made of: a latency behind `position` while it moves
+    state.heard = this.heard();
     state.speed = this.speed;
     state.time = currentTime + QUANTUM / sampleRate; // when this position reaches the output, in context time
     state.playing = this.playing;
     state.scrubbing = scrubbing;
     state.peak = this.peak;
     state.latency = this.wasm.bibby_latency(this.source);
+    state.fftSize = this.wasm.bibby_fft_size(this.source);
     state.resyncs = this.wasm.web_stat(this.source, 0);
+    state.turns = this.wasm.web_stat(this.source, 5);
     state.stalls = this.wasm.web_stat(this.source, 1);
     state.handled = this.handled;
     this.port.postMessage(state);

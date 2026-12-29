@@ -66,7 +66,7 @@ final class Native {
     static native void close();
 
     static native void set(int deck, double speed, boolean pitchLock, double pitch, boolean formantHold,
-            double formant, double crisp, boolean limiter, double gainDb);
+            double formant, double crisp, double gainDb);
 
     static native void play(int deck, boolean play);
 

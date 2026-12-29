@@ -110,6 +110,7 @@ void bibby_destroy(bibby_source *s)
 void bibby_set_ratios(bibby_source *s, double time_ratio, double pitch, double formant)
 {
     if (!s) return;
+    s->s.setFollowLocked(true);
     s->s.setRatios(time_ratio, pitch, formant);
 }
 
@@ -130,19 +131,19 @@ void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, double pitch_
     // With the hold on the formant argument cancels the pitch, so the envelope stays where the
     // source had it, shifted only by the knob. With it off the envelope follows the pitch.
     double formant = formant_hold ? pitch * std::pow(2.0, -formant_shift_semitones / 12.0) : 1.0;
+    s->s.setFollowLocked(pitch_lock != 0);
     s->s.setRatios(speed, pitch, formant);
+}
+
+void bibby_set_follow(bibby_source *s, int follow)
+{
+    if (s) s->s.setFollow(follow != 0, s->s.followLocked);
 }
 
 void bibby_set_crisp(bibby_source *s, double amount)
 {
     if (!s) return;
     s->s.crisp = amount > 0 ? std::min(amount, 1.0) : 0.0;  // NaN counts as off
-}
-
-void bibby_set_limiter(bibby_source *s, double ceiling)
-{
-    if (!s) return;
-    s->s.lim.setCeiling(std::isfinite(ceiling) && ceiling > 0 ? std::min(ceiling, 16.0) : 0.0);
 }
 
 double bibby_process(bibby_source *s, float **out, int n) { return s && out ? s->s.process(out, n) : 0.0; }
@@ -169,11 +170,12 @@ void bibby_get_stats(const bibby_source *s, bibby_stats *o)
     t.analysis_hop = x.Ha;
     t.passes = x.passes;
     t.factor = x.r;
-    t.drift = x.lastDrift;
+    t.heard = x.primed ? x.inputAt(x.resPos) - x.E : 0.0;
     t.frames = x.frameCount;
     t.pulls = x.pulls;
     t.resyncs = x.resyncs;
     t.stalls = x.stalls;
+    t.turns = x.turns;
     const size_t n = o->struct_size > 0 ? std::min((size_t)o->struct_size, sizeof t) : sizeof t;
     std::memcpy(o, &t, n);
 }

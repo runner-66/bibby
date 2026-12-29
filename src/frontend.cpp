@@ -54,7 +54,6 @@ void Source::feStart(int64_t pos)
     std::fill(kE, kE + kHistB, 0.f);
     std::fill(kMask.begin(), kMask.end(), 0);
     feWr = feRd = 0;
-    lim.scanReset();
     feValid = true;
 }
 
@@ -191,7 +190,6 @@ bool Source::feIngestStep()
                 if (!std::isfinite(x[i])) x[i] = 0.f;
         }
         fePos += dir * (int64_t)feH;
-        if (lim.wanted()) lim.scan(feIn);
         // Latched for the whole hop, so every channel gets the same formant factor
         feWarpOn = formantF != 1.0;
         feFormant = formantF;
@@ -223,7 +221,6 @@ bool Source::feIngestStep()
             forwardTransform(chTmp.data());
             for (int c = 0; c < C; c++) hpFifo[c][j] = chTmp[c];
         }
-    if (lim.wanted()) lim.scanCommit(feWr, feFrames > 0);
     if (feFrames > 0) feWr += feH;
     feFrames++;
     feStage = 0;

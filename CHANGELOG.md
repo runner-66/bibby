@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.4.0
+
+Scrubbing that stops and turns exactly where the position did, as the default. No limiter.
+
+### Engine
+
+- **Follow mode, the default.** With the pitch lock on, the output follows the position's path one latency late
+  (`bibby_latency`, 51 ms at 44.1 kHz with the 4096 frame). A change of speed is heard that late and then at once,
+  a stop lands exactly where the position stopped, and a turn exactly where it turned, within the stream: no restart,
+  no crossfade, no resync. A tempo step settles within 70 ms of being heard. `bibby_set_follow(s, 0)` aims the output
+  at the position instead, as before.
+- **A tempo step settles in about 250 ms instead of 1 s** where the output aims at the position (`bibby_set_follow(s, 0)`,
+  and always with the pitch lock off): the stretch factor closes a share of the error with every frame, falling off
+  exponentially, where it was nudged a fixed amount.
+- **Follow mode can be switched while the position moves**, by `bibby_set_follow` or the pitch lock: the output goes
+  on where it is, and the position moves to where the new mode puts it, a latency's movement ahead of the output or on
+  it. It used to jump ahead or stall for a latency to meet the position.
+- **A seek is heard at once from the seek point.** In follow mode a position that moves when the stream starts jumps
+  a latency's worth of movement ahead of the seek point, so the output can follow it from there.
+- **`bibby_stats.heard` replaces `drift`**, in the same place in the struct: where the output is against the position,
+  measured from the frames it is made of. Minus the distance moved in the last latency, in follow mode.
+- **The limiter is gone**, with `bibby_set_limiter` and `bibby_run --limit`. It buried and smeared snares on loud
+  masters; limit on the host's master bus instead.
+
+### Web worklet and npm package
+
+- **The playhead never passes the pointer** and the sound trails the playhead by the latency, stopping and turning where
+  it did. Removed with that: the `follow`, `scrubFrame`, `scrubRestart` and `limiter` settings.
+- **`fftSize`**: the engine's FFT frame, 512 up to the default. A smaller frame is heard sooner (26, 14 or 8 ms at
+  2048, 1024 or 512) and sounds rougher. A change remakes the engine where the sound is.
+- **Reports carry `heard`** in place of `drift`: the track frame of the sound, not an offset. Also `turns` and
+  `fftSize`.
+- **A track ends, or loops, when the sound reaches its end**, not when the playhead does a latency earlier.
+
+### Tests
+
+- `bibby_tests` runs 4 tests at a time (`-j N` for another number), in about a third of the time.
+
+### Builds and releases
+
+- **Version tags stage the npm package instead of publishing it**, as the package's trusted publisher allows, and only
+  once every build of the release has passed. A maintainer approves the staged version on npm, with 2FA. A tag with a
+  suffix (v0.5.0-rc1) stages that version under `next`; it used to take the plain version from `CMakeLists.txt`.
+- **The shared library's soname carries the minor version** (`libbibby.so.0.4`), since 0.4.0 changes the API, and the
+  CMake package has a version file, so `find_package(bibby 0.4)` works and rejects other minor versions.
+- CI also builds for macOS (universal, with the tests), iOS and Windows on ARM64, as releases do.
+
 ## 0.3.0
 
 Scrubbing that keeps up with the pointer, and a deck that plays like a record with the pitch lock off.

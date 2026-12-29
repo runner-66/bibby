@@ -142,41 +142,48 @@ BIBBY_API void bibby_set_deck(bibby_source *s, double speed, int pitch_lock, dou
 BIBBY_API void bibby_set_crisp(bibby_source *s, double amount);
 
 /*
- * Output ceiling, linear (default 0 = off). Stretching can push a loud master past full scale:
- * a loud master with no headroom can come out 3 to 6 dB over, because stretching moves the phases
- * of the mix against each other. By default the output is NOT limited and bibby_process can
- * return samples above 1.0. The host must leave headroom (turn the deck down, or limit on its
- * master bus) or the converter will clip them.
- *
- * The limiter is for hosts that send bibby's output straight to a device, with no mixer in
- * between. It lowers the level and softens drum hits (a snare's peak is cut more than its body),
- * so use it only where nothing downstream can handle the overshoot. With it on, the limiter looks 20 ms
- * ahead and brings those peaks down to the ceiling. It costs no
- * extra latency in the reported position, but the vocoder runs 20 ms further ahead of the output. Where the input itself was
- * hard clipped (repeated runs of three or more equal samples at 0.9 or above) its clipping is kept: those
- * regions are not limited and pass through a soft knee that starts 1 dB under the clip level and
- * never goes above it. With no stretch or pitch change input that is within the ceiling comes
- * out unchanged, clipped or not. A change from off to
- * on or back takes effect at the next bibby_seek, a change of the ceiling at once. Pitch shift
- * and varispeed can still overshoot the ceiling by a fraction of a dB, from the resampler.
+ * The output is not limited: stretching can push a loud master past full scale, by 3 to 6 dB on a loud master with no
+ * headroom, because it moves the phases of the mix against each other. bibby_process can return samples above 1.0,
+ * so the host must leave headroom (turn the deck down, or limit on its master bus) or the converter will clip them.
  */
-BIBBY_API void bibby_set_limiter(bibby_source *s, double ceiling);
+
+/*
+ * Follow mode. 1 (default): the output follows the position's path exactly, one latency (bibby_latency) late, and
+ * never runs ahead of it: a change of speed is heard a latency later and then at once, the output stops where the
+ * position stopped and turns where it turned. Turns read the input the other way within the stream: no restart, no
+ * crossfade, no limit on how far back. A seek is heard at once from where it went: while the position moves, it jumps
+ * a latency's worth of movement ahead of that, so that the output can follow it from there. While the position moves,
+ * the output is behind it by that much (bibby_stats.heard).
+ * 0: the output is where the position is, also right after a change of speed, because the engine aims its frames
+ * where the position will be when they are heard. A change of speed then shows as the output running ahead or behind
+ * for a while (the latency, then a glide back), and a stop as the output holding past the position.
+ * With bibby_set_deck follow mode applies only with the pitch lock on; a record (lock off) is where the position is
+ * already. Can be changed at any time, also while the position moves, and so can the pitch lock: the output goes on
+ * where it is at the same speed, and the position moves to where the new mode puts it against the output (ahead of it
+ * by a latency's worth of movement in follow mode, on it otherwise). A held position stays where the output is to
+ * stop. A change of the pitch lock also changes the pitch of the output already made, about 50 ms of it, which plays
+ * that much faster or slower until it has played out.
+ */
+BIBBY_API void bibby_set_follow(bibby_source *s, int follow);
 
 /* Render exactly n frames per channel into out[c][0..n). Returns the new input position. */
 BIBBY_API double bibby_process(bibby_source *s, float **out, int n);
 
-/* Input read position (where the output currently is, in input samples). */
+/* The position, in input samples. In follow mode (the default) the output is this minus bibby_stats.heard, a latency
+   behind while the position moves; otherwise it is about here. */
 BIBBY_API double bibby_get_position(const bibby_source *s);
 
-/* Restart the stream at an input position. The next bibby_process call primes the engine. */
+/* Restart the stream at an input position, heard at once from there. The next bibby_process call primes the engine.
+   In follow mode a position that moves when it primes starts a latency's worth of movement ahead (bibby_set_follow). */
 BIBBY_API void bibby_seek(bibby_source *s, double pos);
 
 /* bibby_seek with no crossfade from the old stream, whatever xfade the source was made with. For a host that loads a
    different track into the same source: creating a source costs milliseconds, a cut costs nothing. */
 BIBBY_API void bibby_seek_cut(bibby_source *s, double pos);
 
-/* Processing latency in output samples: (N/2)/pitch at equal rates.
-   Bibby compensates it internally, this is informational for live-input use. */
+/* Processing latency in output samples. In follow mode, how late the output follows the position's path: (N/2)/pitch
+   at equal rates and a little more (about 51 ms at 44.1 kHz with the 4096 frame). Otherwise (N/2)/pitch, which the
+   engine compensates by aiming its frames ahead. */
 BIBBY_API int bibby_latency(const bibby_source *s);
 
 /* FFT size in use. */
@@ -192,12 +199,16 @@ typedef struct {
     int fft_size;
     int analysis_hop; /* current Ha */
     int passes;       /* current multi-pass count k */
-    double factor;    /* current vocoder factor r (after drift nudge) */
-    double drift;     /* last measured drift, input samples */
-    int64_t frames;   /* analysis frames since the last seek */
-    int64_t pulls;    /* fill calls since creation */
-    int64_t resyncs;  /* hard resyncs since creation */
-    int64_t stalls;   /* blocks rendered as silence because the engine fell behind, should stay 0 */
+    double factor;    /* current vocoder factor r */
+    /* Where the output is, measured from the frames it is made of: the input position at the output's read point
+       minus the position (bibby_get_position), input samples. In follow mode minus the distance the position moved
+       in the last bibby_latency; without it about 0, off by a little for a while after a speed change. */
+    double heard;
+    int64_t frames;  /* analysis frames since the last seek */
+    int64_t pulls;   /* fill calls since creation */
+    int64_t resyncs; /* hard resyncs since creation */
+    int64_t stalls;  /* blocks rendered as silence because the engine fell behind, should stay 0 */
+    int64_t turns;   /* follow mode: turns of the stream in place, since creation */
 } bibby_stats;
 BIBBY_API void bibby_get_stats(const bibby_source *s, bibby_stats *out);
 

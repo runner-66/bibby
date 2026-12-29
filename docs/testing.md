@@ -5,7 +5,7 @@ Run from the project folder. The Python tools need numpy.
 | command | what it checks |
 |---|---|
 | `cmake -B build -G Ninja && ninja -C build` | build |
-| `build/bibby_tests` | unit tests |
+| `build/bibby_tests` | unit tests, 4 at a time, longest first; `-j N` runs N at a time (`-j 1` one after another). The memory test changes the process's address-space limit, so it runs alone at the end |
 | `build/bibby_bench` | CPU use and worst block. `spikes` measures the worst block while the controls move, at 44.1, 96 and 384 kHz. Any other argument turns crisp highs on |
 | `tools/android-run-tests.sh build-android-x86_64/bibby_tests` | the unit tests on a phone or emulator that `adb` sees. Build with the NDK toolchain and `-DBIBBY_TOOLS=ON` first (README) |
 | `./run_tests.sh` | renders the test corpus (made by `tools/gen_signals.py`) into `out/bibby` and `out/bibbyfull`, with metrics per render and a table in `REPORT.txt` |

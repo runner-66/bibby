@@ -32,7 +32,8 @@ const ZOOM_MAX = 60;
 const PEAK_BUCKET = 64; // samples per stored waveform peak
 
 const sliders = ["speed", "pitch", "formant", "crisp", "gain"];
-const switches = ["pitchLock", "formantHold", "limiter", "loop"];
+const switches = ["pitchLock", "formantHold", "loop"];
+const HEARD_COLOR = "#ffb454"; // the marker of where the sound is, against the playhead's white
 const format = {
   speed: (v) => `${v.toFixed(2)}x`,
   pitch: (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} st`,
@@ -61,7 +62,7 @@ let position = 0; // where the engine is, as last reported
 let shown = 0; // where the output is right now, which is what the waveforms centre on
 let zoomSeconds = 4;
 let channels = []; // the decoded samples, for drawing a close-up from the real samples
-const reports = []; // recent {time, position} from the worklet, oldest first
+const reports = []; // recent {time, position, heard} from the worklet, oldest first
 let playing = false;
 let dragging = false;
 let loads = 0;
@@ -137,6 +138,7 @@ function readSettings() {
   const settings = {};
   for (const id of sliders) settings[id] = Number($(id).value);
   for (const id of switches) settings[id] = $(id).checked;
+  settings.fftSize = Number($("fftSize").value);
   // Unlocked, Bibby moves the pitch by the speed itself: it is sent without that part, so what is heard is `pitch`
   settings.pitch = settings.pitchLock ? pitch : pitch - 12 * octaves(settings.speed);
   settings.gain = 10 ** (settings.gain / 20);
@@ -189,7 +191,7 @@ function openFile(file) {
 function onState({ detail: state }) {
   position = state.position;
   playing = state.playing;
-  reports.push({ time: state.time, position: state.position });
+  reports.push({ time: state.time, position: state.position, heard: state.heard });
   if (reports.length > 64) reports.shift();
   showMeters(state);
 }
@@ -206,8 +208,13 @@ function showMeters(state) {
   const db = 20 * Math.log10(peakHeld);
   $("peak").textContent = peakHeld > 0 ? `${db.toFixed(1)} dBFS${db > 0 ? " (clipping)" : ""}` : "silent";
   $("peak").classList.toggle("over", db > 0);
+  $("fft").textContent = state.fftSize;
+  // Half a frame: how long after a change of speed it is heard
+  $("fftTime").textContent = `${((500 * state.fftSize) / track.sampleRate).toFixed(0)} ms`;
   $("latency").textContent = `${((1000 * state.latency) / context.sampleRate).toFixed(1)} ms`;
+  $("heard").textContent = `${((1000 * (state.heard - state.position)) / track.sampleRate).toFixed(1)} ms`;
   $("resyncs").textContent = state.resyncs;
+  $("turns").textContent = state.turns;
   $("stalls").textContent = state.stalls;
   if (context.baseLatency) $("bufferTime").textContent = `${Math.round(1000 * context.baseLatency)} ms`;
 }
@@ -267,30 +274,33 @@ function formatTime(samples) {
   return `${minutes}:${(seconds % 60).toFixed(1).padStart(4, "0")}`;
 }
 
-// The position of the sound coming out of the speakers now. The worklet reports in bursts when the audio buffer
-// is big, so each report carries the audio time it is for, and the page looks up where the output is on that clock.
-function displayedPosition() {
+// The playhead (key "position") or where the sound is (key "heard") for the output coming out of the speakers now.
+// The worklet reports in bursts when the audio buffer is big, so each report carries the audio time it is for, and
+// the page looks up where the output is on that clock.
+function displayed(key) {
   const latest = reports.at(-1);
+  // Paused, the worklet sends no reports, and a seek moves only the position here: the sound is where it is
   if (!latest || context?.state !== "running") return position;
   const stamp = context.getOutputTimestamp();
-  if (!stamp.contextTime) return latest.position;
-  const heard = stamp.contextTime + (performance.now() - stamp.performanceTime) / 1000;
-  if (heard >= latest.time) return latest.position;
+  if (!stamp.contextTime) return latest[key];
+  const now = stamp.contextTime + (performance.now() - stamp.performanceTime) / 1000;
+  if (now >= latest.time) return latest[key];
   for (let i = reports.length - 2; i >= 0; i--) {
     const before = reports[i];
-    if (before.time > heard) continue;
+    if (before.time > now) continue;
     const after = reports[i + 1];
-    const jump = Math.abs(after.position - before.position) > 12 * (after.time - before.time) * context.sampleRate;
-    if (jump) return before.position; // a seek or a loop: no sweeping across the track
-    return before.position + ((after.position - before.position) * (heard - before.time)) / (after.time - before.time);
+    const jump = Math.abs(after[key] - before[key]) > 12 * (after.time - before.time) * context.sampleRate;
+    if (jump) return before[key]; // a seek or a loop: no sweeping across the track
+    return before[key] + ((after[key] - before[key]) * (now - before.time)) / (after.time - before.time);
   }
-  return reports[0].position;
+  return reports[0][key];
 }
 
 function draw() {
   requestAnimationFrame(draw);
   if (!peaks) return;
-  shown = displayedPosition();
+  shown = displayed("position");
+  const heard = displayed("heard");
 
   const zoom = $("zoom");
   zoom.dataset.position = Math.round(shown);
@@ -300,11 +310,17 @@ function draw() {
   drawWave(z, zoom.width, zoom.height, shown - span / 2, shown + span / 2, "#5ec8a8");
   z.fillStyle = "#fff";
   z.fillRect(zoom.width / 2 - 1, 0, 2, zoom.height);
+  // Where the sound is: the engine trails the playhead by its latency while it moves, and meets it where it stops
+  const heardX = zoom.width / 2 + ((heard - shown) / span) * zoom.width;
+  z.fillStyle = HEARD_COLOR;
+  z.fillRect(Math.round(heardX) - 1, 0, 2, zoom.height);
 
   const overview = $("overview");
   const o = overview.getContext("2d");
   o.clearRect(0, 0, overview.width, overview.height);
   o.drawImage(overviewImage, 0, 0);
+  o.fillStyle = HEARD_COLOR;
+  o.fillRect(Math.min(heard / length, 1) * overview.width - 1, 0, 2, overview.height);
   o.fillStyle = "#fff";
   o.fillRect(Math.min(shown / length, 1) * overview.width - 1, 0, 2, overview.height);
 
@@ -430,6 +446,7 @@ $("reset").addEventListener("click", () => {
 });
 $("play").addEventListener("click", togglePlay);
 $("buffer").addEventListener("change", () => queueAudio(replaceAudio));
+$("fftSize").addEventListener("change", updateControls);
 document.addEventListener("keydown", (event) => {
   if (event.code !== "Space" || event.repeat || event.target.matches("button, select, input[type=checkbox], input[type=file]"))
     return;

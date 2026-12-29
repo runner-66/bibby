@@ -71,7 +71,8 @@ bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double out
     Xi.assign(C, NB);
     Rr.assign(NB, 0.f);
     Ri.assign(NB, 0.f);
-    for (auto *vec : {&mag, &ph, &phPrev, &fbin, &omega, &phs, &rotc, &rots, &peakTheta}) vec->assign(NB, 0.f);
+    for (auto *vec : {&mag, &ph, &phPrev, &fbin, &omega, &omegaKeep, &phs, &rotc, &rots, &peakTheta})
+        vec->assign(NB, 0.f);
     histCap = N / (4 * (N / 64)) + 2;  // L <= N/(4*Ha)+1 with Ha >= N/64
     hist.assign(histCap, NB);
     fIdx.assign(NB, 0);
@@ -130,7 +131,6 @@ bool Source::init(bibby_fill_fn f, void *u, int channels, double inR, double out
     int64_t F2 = nextPow2(4 * (int64_t)N);
     feMask = F2 - 1;
     feFifo.assign(C, F2);
-    lim.init(C, feH, F2, F, 2 * N, inR);
     feT.assign(feM, 0.f);
     feT2.assign(feM, 0.f);
     feXr.assign(feM / 2 + 1, 0.f);
@@ -192,7 +192,9 @@ void Source::setRatios(double tr, double p, double formant)
     // A turn reads back over the output already made, the way a record turns back: no restart, so no crossfade
     // between two streams of unrelated phase. Only with too little kept behind the read point does the stream
     // restart where the output is, the other way.
-    const bool turned = primed && !newFreeze && newDir != dir * rdir;
+    // Follow mode turns in the stream itself, once the path it follows turns (followBegin)
+    const bool fol = follow();
+    const bool turned = !fol && primed && !newFreeze && newDir != dir * rdir;
     if (turned && rdir < 0) rdir = 1;
     else if (turned && canReadBack(kChunk)) rdir = -1;
     else if (turned) resyncPending = true;
@@ -200,6 +202,7 @@ void Source::setRatios(double tr, double p, double formant)
         eBase = E;
         oBase = oNow;
     }
+    const double svOld = signedSpeed();
     // Vocoder output already queued ahead of the play point now plays at the new pitch,
     // so it takes a different time to drain. Move the expected position with it, so a
     // pitch jump is not mistaken for drift (which would bend the tempo or resync).
@@ -208,7 +211,8 @@ void Source::setRatios(double tr, double p, double formant)
     // only on how that stretch changes. Speed and pitch moving together (pitch lock off: a
     // record) keep it: the queue just plays slower or faster and nothing is off. So a change
     // is taken as that coupled part plus the rest, and only a rest that is pitch moves E.
-    if (primed && !resyncPending && !turned && rdir > 0 && !freeze && !newFreeze) {
+    // Follow mode puts every frame on the position's path and needs no such correction.
+    if (!fol && primed && !resyncPending && !turned && rdir > 0 && !freeze && !newFreeze) {
         double queued = (double)(sCur - resPos);
         double qNew = p * rateRatio;
         double vNew = std::fabs(tr) * rateRatio;
@@ -223,7 +227,9 @@ void Source::setRatios(double tr, double p, double formant)
     }
     timeRatio = tr;
     pitch = p;
-    freeze = newFreeze;
+    if (!newFreeze) eDir = newDir;
+    // Follow mode holds once the stream is where the position stopped (followBegin), not at once
+    if (!fol || !primed) freeze = newFreeze;
     // The stream's own direction changes only with a restart: prime starts it the way that is heard
     if (!newFreeze && !primed) {
         dir = newDir;
@@ -233,6 +239,7 @@ void Source::setRatios(double tr, double p, double formant)
     }
     v = std::fabs(tr) * rateRatio;
     q = p * rateRatio;
+    if (signedSpeed() != svOld && pathCount > 0) pathPush(oBase, eBase, signedSpeed());
     // pitch-up drops everything that would land above Nyquist, a brick wall
     // Crossover of the grain path, from the tempo alone
     const double st = 1.0 / std::max(std::fabs(tr), 1e-12);
@@ -251,6 +258,7 @@ void Source::seek(double pos, bool crossfade)
     oNow = oBase = 0;
     primed = false;
     resyncPending = false;
+    pathCount = 0;  // the position was here before the seek
 }
 
 int Source::hopIndex(double r)
@@ -262,10 +270,24 @@ int Source::hopIndex(double r)
     return 4;  // multi-pass
 }
 
-void Source::chooseGeometry(double rNew)
+// The bounds of chooseGeometry: the factor at which each single-pass hop gives way to the next, the last to multi-pass
+static const double kGeoBounds[4] = {2.2, 3.2, 5.2, 6.0};
+
+double Source::geometryMaxFactor(int ha, int k) const
 {
-    static const double bounds[4] = {2.2, 3.2, 5.2, 6.0};
-    int prevIdx = Ha == 0 ? -1 : (passes > 1 ? 4 : (Ha == N / 8 ? 0 : Ha == N / 16 ? 1 : Ha == N / 32 ? 2 : 3));
+    const double bound = k > 1 ? 4.0 * k : kGeoBounds[ha == N / 8 ? 0 : ha == N / 16 ? 1 : ha == N / 32 ? 2 : 3];
+    return 1.01 * bound;  // and its hysteresis
+}
+
+Source::Geometry Source::geometryFor(double rNew, Geometry prev) const
+{
+    const double *bounds = kGeoBounds;
+    const int prevIdx = prev.ha == 0 ? -1
+                                     : (prev.passes > 1 ? 4
+                                                        : (prev.ha == N / 8    ? 0
+                                                           : prev.ha == N / 16 ? 1
+                                                           : prev.ha == N / 32 ? 2
+                                                                               : 3));
     int idx = hopIndex(rNew);
     if (prevIdx >= 0 && idx != prevIdx && std::abs(idx - prevIdx) == 1) {
         double b = bounds[std::min(idx, prevIdx)];
@@ -274,17 +296,20 @@ void Source::chooseGeometry(double rNew)
     int k = 1;
     if (idx == 4) {
         k = std::max(2, (int)std::ceil(rNew / 4.0 - 1e-12));
-        if (passes > 1 && k != passes && std::abs(k - passes) == 1) {
-            double b = 4.0 * std::min(k, passes);
-            if (std::fabs(rNew - b) <= 0.01 * b) k = passes;
+        if (prev.passes > 1 && k != prev.passes && std::abs(k - prev.passes) == 1) {
+            double b = 4.0 * std::min(k, prev.passes);
+            if (std::fabs(rNew - b) <= 0.01 * b) k = prev.passes;
         }
     }
     static const int div[5] = {8, 16, 32, 64, 32};
-    int newHa = N / div[idx];
-    if (newHa != Ha || k != passes) {
-        Ha = newHa;
-        passes = k;
-    }
+    return {N / div[idx], k};
+}
+
+void Source::chooseGeometry(double rNew)
+{
+    const Geometry g = geometryFor(rNew, {Ha, passes});
+    Ha = g.ha;
+    passes = g.passes;
     bypassPeaks = passes >= 7;
 }
 
@@ -389,14 +414,25 @@ void Source::transientParams(double &gain2, double &rampK) const
 
 void Source::prime()
 {
-    lastDrift = 0;  // a primed stream is where the output should be
     BIBBY_PROF(P_PRIME);
     // A stream that was being read back starts over the way it was heard
     dir *= rdir;
     rdir = 1;
-    feValid = false;
-    // Fresh stream at E: frame 0 is centred on round(E), first half zeros.
-    int64_t p0 = (int64_t)std::llround(E);
+    resetAnalysis();
+    // Fresh stream at E: frame 0 is centred on round(E), first half zeros. A seek is heard at once, where it went. In
+    // follow mode the sound is the position one latency ago, so a position that moves starts that far on: the path
+    // runs back through E one latency ago, and the stream reads the way it moves.
+    const double p0At = E;
+    if (pathCount == 0) {
+        if (follow()) {
+            E = eBase = E + signedSpeed() * (H2 + followGuard()) / q;
+            oBase = oNow;
+        }
+        pathPush(oNow, E, signedSpeed());
+    }
+    if (follow() && !freeze) dir = eDir;
+    int64_t p0 = (int64_t)std::llround(follow() ? pathAt((double)oNow - (H2 + followGuard()) / q) : p0At);
+    warmPending = freeze;
     for (int c = 0; c < C; c++) {
         std::fill(frame[c].begin(), frame[c].end(), 0.f);
         std::fill(ola[c].begin(), ola[c].end(), 0.f);
@@ -410,10 +446,7 @@ void Source::prime()
         std::fill(lFin[c].begin(), lFin[c].end(), 0.f);
     }
     std::fill(lOlaW.begin(), lOlaW.end(), 0.f);
-    std::fill(lPhs.begin(), lPhs.end(), 0.f);
-    std::fill(lPhPrev.begin(), lPhPrev.end(), 0.f);
     lFinNext = -64;
-    bandOn = bandWas = false;
     gW = 0.0;
     gFadeIn = 0.0;
     if (freeze) {
@@ -433,23 +466,13 @@ void Source::prime()
         aCur = (double)p0;
     }
     sCur = H2;
+    mapCount = 0;
+    mapPush();
     hsAcc = 0;
     emitted = 0;
-    lim.beginStream();
     resPos = H2;  // output starts exactly at frame 0's centre, no discard needed
     histStart = H2;
-    frameCount = 0;
-    histCount = 0;
-    histHead = 0;
-    for (size_t i = 0; i < hist.size(); i++) std::fill(hist[i].begin(), hist[i].end(), 0.f);
-    onsetD = 0;
-    pass = 0;
     credit = creditStart * unitsPerHop();
-    std::fill(prevState.begin(), prevState.end(), 0);
-    for (size_t c = 0; c < held.size(); c++) std::fill(held[c].begin(), held[c].end(), 0.f);
-    for (size_t c = 0; c < lHeld.size(); c++) std::fill(lHeld[c].begin(), lHeld[c].end(), 0.f);
-    std::fill(phs.begin(), phs.end(), 0.f);
-    std::fill(phPrev.begin(), phPrev.end(), 0.f);
     Ha = 0;
     passes = 1;
     winValid = false;
@@ -457,6 +480,11 @@ void Source::prime()
     r0 = clampFactor(r0);
     r = rPrev = rFrame = r0;
     chooseGeometry(r);
+    // Follow mode goes on from the prime frame's geometry: at a slow speed its later passes come first
+    geoHa = Ha;
+    geoPasses = passes;
+    followHa = Ha;
+    followW = freeze ? 0.0 : passes / r0;
     updateWindows(r, freeze);
     hsNom = Ha * r / passes;
     lastHs = 0;
@@ -465,8 +493,30 @@ void Source::prime()
     unit = U_ANA;
     unitCh = 0;
     rotStep = 0;
-    frameAnalysed = false;
     olaGain = hsNom / sumProd;
+}
+
+void Source::resetAnalysis()
+{
+    // Everything measured from earlier frames: the next one starts the analysis over, as the first of a stream
+    feValid = false;
+    for (size_t i = 0; i < hist.size(); i++) std::fill(hist[i].begin(), hist[i].end(), 0.f);
+    histCount = histHead = 0;
+    onsetD = 0;
+    std::fill(prevState.begin(), prevState.end(), 0);
+    for (size_t c = 0; c < held.size(); c++) std::fill(held[c].begin(), held[c].end(), 0.f);
+    for (size_t c = 0; c < lHeld.size(); c++) std::fill(lHeld[c].begin(), lHeld[c].end(), 0.f);
+    std::fill(phs.begin(), phs.end(), 0.f);
+    std::fill(phPrev.begin(), phPrev.end(), 0.f);
+    phSpan = 0;
+    keepOmega = false;
+    std::fill(lPhs.begin(), lPhs.end(), 0.f);
+    std::fill(lPhPrev.begin(), lPhPrev.end(), 0.f);
+    lMcPrev = kNoFrame;
+    bandOn = bandWas = false;
+    frameCount = 0;
+    frameAnalysed = false;
+    pass = 0;
 }
 
 double Source::clampFactor(double rr) const { return std::clamp(rr, minStretch(), kMaxFactor); }
@@ -476,6 +526,10 @@ void Source::unitBegin()
     BIBBY_PROF(P_BEGIN);
     double rNew = r;
     frameAnalysed = false;
+    if (follow() && !(freeze && frameCount < 2 && warmPending)) {
+        followBegin();
+        return;
+    }
     if (freeze && frameCount < 2) {
         // Freeze needs a frequency estimate per bin, which takes two analysed frames.
         // Right after a prime there is only one, so read one more hop first. Without
@@ -519,7 +573,6 @@ void Source::unitBegin()
         // ---- position control, once per hop ----
         double eFrame = eBase + dir * v * ((double)(oNow - oBase) + (sCur - resPos) / q);
         double drift = dir * (aCur - eFrame);
-        lastDrift = drift;
         double r0 = q / std::max(v, 1e-12);
         double rMin = minStretch();
         bool clamped = r0 < rMin || r0 > kMaxFactor;
@@ -546,13 +599,13 @@ void Source::unitBegin()
                 ad = 0;
                 drift = 0;
             }
-            // The nudge grows with the drift up to one frame (4096 samples at 44.1 kHz).
-            double D = std::max<double>(N, (double)nextPow2((int64_t)std::ceil(ad)));
-            // The nudge is added to the stretch factor: a core that is ahead
-            // gets a larger factor and slows down.
-            double sf = 1.0 / std::max(v, 1e-12);
-            double nudge = 0.1 * std::min(ad / D, sf);
-            rNew = clampFactor(q * (sf + (drift > 0 ? nudge : -nudge)));
+            // The next frame lands Ha * r vocoder samples on and Ha input samples on, so its drift is
+            // drift + Ha - v * Ha * r / q. Choose r so that it closes the share f of the drift: the error then
+            // falls off exponentially in output time, kTau, at every speed, and never overshoots at a steady
+            // speed. A core that is ahead gets a larger factor and waits, one behind a smaller one and runs.
+            const double hop = std::max(Ha, 1);
+            const double f = std::min(kGlideMax, hop / std::max(v, 1e-12) / (kGlideTau * N));
+            rNew = clampFactor(q * (hop + f * drift) / (hop * std::max(v, 1e-12)));
         }
         rPrev = rFrame;
         r = rNew;
@@ -579,11 +632,16 @@ void Source::unitBeginPulled()
         std::memmove(fr, fr + Ha, sizeof(float) * (N - Ha));
         std::memcpy(fr + N - Ha, pullBuf[c].data(), sizeof(float) * Ha);
     }
+    if (placing) {
+        placeFinish();
+        return;
+    }
     beginFinish(Ha / (double)passes);
 }
 
 void Source::beginFinish(double dist)
 {
+    keepOmega = false;
     aCur += dir * dist;
     hsNom = dist * r;
     hsAcc += hsNom;
@@ -598,9 +656,243 @@ void Source::beginFinish(double dist)
     rotStep = 0;
 }
 
+double Source::inputAt(double s) const
+{
+    if (mapCount == 0) return E;
+    // Newest first: the read point is a few frames behind the newest one
+    int i = mapHead;
+    for (int k = 1; k < mapCount; k++) {
+        const int j = (i - 1) & (kMap - 1);
+        if ((double)mapS[j] <= s) {
+            const double span = (double)(mapS[i] - mapS[j]);
+            const double t = span > 0 ? std::clamp((s - (double)mapS[j]) / span, 0.0, 1.0) : 1.0;
+            return mapA[j] + t * (mapA[i] - mapA[j]);
+        }
+        i = j;
+    }
+    return mapA[i];
+}
+
+void Source::setFollow(bool on, bool locked)
+{
+    const bool was = follow();
+    followOn = on;
+    followLocked = locked;
+    if (follow() == was) return;
+    // The sound goes on where it is, and the position moves to where the new mode puts it against the sound: a
+    // latency's movement ahead of it in follow mode (as after a seek), on it otherwise. Kept as it was, the position
+    // would be a latency's movement away from where the new mode wants the sound, which then jumps or stalls to meet it.
+    // A held position stays: it is where the sound is to stop, which a follow stream may still be on its way to.
+    if (primed && !resyncPending && timeRatio != 0.0) {
+        const double heard = inputAt((double)resPos);
+        E = follow() ? heard + signedSpeed() * (H2 + followGuard()) / q : heard;
+    }
+    eBase = E;
+    oBase = oNow;
+    pathCount = 0;
+    pathPush(oNow, E, signedSpeed());
+    if (follow()) {
+        // Reading back is not how follow mode turns: read on, and followBegin turns the stream if it has to
+        rdir = 1;
+    } else {
+        // A frame that follow mode has made room for but not yet placed reads a hop on from the last, as the frames
+        // without follow mode do: from the path, which now starts here, it would read a latency short
+        if (unit == U_PLACE) placeAt(timeRatio == 0.0 ? 0 : std::max(1, (int)std::lround(followHa)));
+        // A held or turning follow stream: the usual freeze. A stream reading against the position turns by reading
+        // back over what it played, as a turn does (setRatios), or restarts with too little kept.
+        freeze = timeRatio == 0.0;
+        if (primed && timeRatio != 0.0 && dir != eDir) {
+            if (!resyncPending && canReadBack(kChunk)) {
+                rdir = -1;
+            } else {
+                resyncPending = true;
+                dir = eDir;
+            }
+        }
+    }
+}
+
+void Source::shiftPath(double by)
+{
+    E += by;
+    eBase += by;
+    for (int k = 0, i = pathHead; k < pathCount; k++, i = (i - 1) & (kPath - 1)) path[i].e += by;
+}
+
+int Source::pathSegment(double t) const
+{
+    // The path is straight between its points: each holds from its frame on at its speed, and the oldest also before
+    int i = pathHead;
+    for (int k = 0; k + 1 < pathCount && (double)path[i].o > t; k++) i = (i - 1) & (kPath - 1);
+    return i;
+}
+
+double Source::pathAt(double t) const
+{
+    if (pathCount == 0) return E;
+    const PathPoint &a = path[pathSegment(t)];
+    return a.e + a.sv * (t - (double)a.o);
+}
+
+void Source::spliceTurn(double aNew)
+{
+    BIBBY_PROF(P_PRIME);
+    turns++;
+    // What prime does for the analysis, but the output time line, the overlap-add and the FIFO go on: the old
+    // stream's last frames fade out under their windows as the new ones fade in under theirs.
+    dir = -dir;
+    freeze = false;
+    warmPending = false;
+    resetAnalysis();
+    const int64_t p0 = (int64_t)std::llround(aNew);
+    pullEngine(p0 - dir * (int64_t)H2, N);
+    for (int c = 0; c < C; c++) std::memcpy(frame[c].data(), pullBuf[c].data(), sizeof(float) * N);
+    readPos = p0 + dir * (int64_t)H2;
+    aCur = (double)p0;
+    passes = 1;
+    hsAcc = 0;
+    placing = false;
+    updateWindows(r, false);
+    mapA[mapHead] = aCur;
+    olaGain = hsNom / sumProd;
+    unit = U_ANA;
+    unitCh = 0;
+    rotStep = 0;
+}
+
+void Source::followBegin()
+{
+    warmPending = false;
+    // Only when the next frame is heard is fixed here, from how fast the path moves. Where it reads is fixed as late as
+    // possible, in followPlace: the later, the less of the path it has to guess. On a steady path the hops are the
+    // ones the usual geometry gives for that speed (chooseGeometry), passes included: a frame of Ha input is placed,
+    // and sounded in `passes` output hops that each cover Ha / passes of the path.
+    const double s0 = (double)sCur, h = N / 8.0;
+    // Input per vocoder sample, the way the stream reads: the path's own speed where it is straight over the hop, so
+    // that the hops are exact (a difference of two positions carries rounding, which adds up to a hop a sample off
+    // every few dozen hops)
+    const int seg0 = pathSegment(followTime(s0)), seg1 = pathSegment(followTime(s0 + h));
+    const double w = seg0 == seg1 ? dir * path[seg0].sv / q : dir * (followTarget(s0 + h) - followTarget(s0)) / h;
+    // A later pass of a frame goes on while the path still moves the way the stream reads, no faster than the passes
+    // cover, and no slower than their geometry stretches to. A stop, a turn, a path that ran more than a pass ahead
+    // (it sped up from slow, where frames have many passes) or one that slowed past the geometry places a new frame at
+    // once instead, which holds, turns, catches up there, or gets more passes.
+    const bool moving = w > kFollowStill;
+    const double passIn = geoHa / (double)geoPasses;
+    if (pass != 0 && !freeze &&
+        (!moving || dir * (followTarget(s0) - aCur) - (pass - 1) * passIn > passIn + 1.0 ||
+         1.0 / w > geometryMaxFactor(geoHa, geoPasses)))
+        pass = 0;
+    const bool later = pass != 0 && !freeze;
+    if (pass == 0 && moving) {
+        const Geometry g = geometryFor(clampFactor(1.0 / w), {geoHa, geoPasses});
+        Ha = geoHa = g.ha;
+        passes = geoPasses = g.passes;
+        bypassPeaks = passes >= 7;
+    }
+    if (pass == 0 && !moving) passes = 1;
+    double hs = h;  // held: the freeze hop
+    if (moving) {
+        // An output hop that covers the input of a pass at the path's speed, shorter behind the path: on top of the
+        // path's speed, kFollowShare of the lag per pass. The passes done so far of this frame are not a lag, nor is a
+        // gap within a sample, which is the rounding of where frames read: a steady path gets steady hops.
+        const double ha = std::max(geoHa, 1) / (double)geoPasses;
+        double lag = dir * (followTarget(s0) - aCur) - (later ? pass - 1 : geoPasses - 1) * ha;
+        if (lag > driftTol / 4.0) {
+            // Faster than min_factor lets the vocoder run: the position follows what is played instead, as it does
+            // without follow mode (unitBegin)
+            shiftPath(-dir * lag);
+            lag = 0;
+        }
+        hs = std::max({N / 64.0, ha * minStretch(), ha / (w + kFollowShare * std::max(0.0, lag - 1.0) / ha)});
+        // No longer than the geometry's own hop at the slowest speed it is chosen for: a path that slowed within a
+        // frame of many passes would ask for longer ones, which leave gaps in the overlap-add. Capped, the stream gets
+        // ahead of the path and holds until it catches up.
+        hs = std::min(hs, ha * geometryMaxFactor(geoHa, geoPasses));
+        followHa = geoHa;
+        followW = w * geoPasses;
+    }
+    hsAcc += hs;
+    const int Hs = std::max(1, (int)std::floor(hsAcc));
+    hsAcc -= Hs;
+    lastHs = Hs;
+    hsNom = hs;
+    advance(Hs);
+    if (pass != 0) {
+        // The same frame again, its phases one hop on (as the usual engine's later passes)
+        olaGain = hsNom / sumProd;
+        unit = U_PHASE;
+        unitCh = 0;
+        rotStep = 0;
+        return;
+    }
+    unit = U_PLACE;
+}
+
+void Source::followPlace()
+{
+    BIBBY_PROF(P_BEGIN);
+    const double aT = followTarget((double)sCur);
+    const double e = dir * (aT - aCur);
+    // Turn round once the position goes the other way and the path has gone back past the last frame
+    if (e < -N / 64.0 && (eDir != dir || dir * (followTarget((double)sCur + N / 8.0) - aT) < 0)) {
+        spliceTurn(aT);
+        return;
+    }
+    // Read to the path, at most N/8 (a faster path is caught up by shorter hops, see followBegin). Close to the
+    // geometry's hop, take that hop, as the usual engine does: the gap moves by up to a sample of the output hops'
+    // rounding (followW) and a sample of where frames read, which rounding alone would turn into hops of one sample
+    // more or less, and a factor that never settles at 1 at 1.0x, where the vocoder returns its input.
+    const long nominal = std::lround(followHa);
+    const bool onPath = std::fabs(e - (double)nominal) <= 1.0 + followW;
+    placeAt((int)std::min<double>(onPath ? (double)nominal : std::floor(e + 0.5), N / 8));
+}
+
+void Source::placeAt(int ha)
+{
+    if (ha < 1) {
+        // Where the path is, or past it: hold, as a freeze does
+        freeze = true;
+        passes = 1;
+        updateWindows(r, true);
+        olaGain = hsNom / sumProd;
+        unit = U_PHASE;
+        unitCh = 0;
+        rotStep = 0;
+        return;
+    }
+    freeze = false;
+    Ha = ha;
+    placing = true;
+    pullPos = readPos;
+    pullCount = Ha;
+    pullStage = 0;
+    unit = U_PULL;
+}
+
+void Source::placeFinish()
+{
+    placing = false;
+    aCur += dir * (double)Ha;
+    mapA[mapHead] = aCur;  // advance() noted the frame before its input was known
+    // Too little input since the last frame that measured frequencies to measure them again: keep its (see unitPolar)
+    phSpan += Ha;
+    keepOmega = phSpan < N / 64.0 && frameCount >= 2;
+    // The factor from the output hop before its rounding, as the usual engine's (beginFinish)
+    rPrev = rFrame;
+    r = clampFactor(hsNom * passes / (double)Ha);
+    rFrame = r;
+    updateWindows(r, false);
+    olaGain = hsNom / sumProd;
+    unit = U_ANA;
+    unitCh = 0;
+    rotStep = 0;
+}
+
 void Source::advance(int Hs)
 {
     sCur += Hs;
+    mapPush();
     emitUpTo(sCur - H2);
 }
 
@@ -622,8 +914,6 @@ void Source::emitUpTo(int64_t upto)
             hbNorm[i] = 1.0f / std::max(hbW[o0 + i], kMinWeight);
             olaW[o0 + i] = hbW[o0 + i] = 0.f;
         }
-        if (lim.on())
-            for (int i = 0; i < n; i++) eMasked[i] = lim.takeMask(o0 + i, norm[i]);
         for (int c = 0; c < C; c++) {
             float *y = lBlk[c].data(), *w = ola[c].data() + o0, *h = hbOla[c].data() + o0;
             for (int i = 0; i < n; i++) {
@@ -645,15 +935,7 @@ void Source::emitUpTo(int64_t upto)
                 for (int i = 0; i < n; i++) y[i] = y[i] - y1[i];
             }
         }
-        float *pk = ePeak.data();
-        for (int i = 0; i < n; i++) pk[i] = 0.f;
-        for (int c = 0; c < C; c++) {
-            const float *y = lBlk[c].data();
-            std::memcpy(fifo[c].data() + f0, y, sizeof(float) * (size_t)n);
-            for (int i = 0; i < n; i++) pk[i] = std::max(pk[i], std::fabs(y[i]));
-        }
-        if (lim.on())
-            for (int i = 0; i < n; i++) lim.step(idx + i, pk[i], eMasked[i] != 0);
+        for (int c = 0; c < C; c++) std::memcpy(fifo[c].data() + f0, lBlk[c].data(), sizeof(float) * (size_t)n);
         idx += n;
     }
     if (upto > emitted) emitted = upto;
@@ -665,7 +947,6 @@ void Source::unitAna(int c)
     const float *fr = frame[c].data();
     for (int i = 0; i < N; i++) tmp[(i + H2) & (N - 1)] = fr[i] * wa[i];
     fft.forward(tmp.data(), Xr[c].data(), Xi[c].data());
-    if (c == 0) lim.beginFrame(feRd, N, noStretch());
     if (c == 0) lowAnalyse();
     if (c == 0) {
         for (int i = 0; i < N; i++) tmp[(i + H2) & (N - 1)] = fr[i] * wa[i] * ramp[i];
@@ -678,16 +959,26 @@ void Source::unitPolar()
     BIBBY_PROF(P_POLAR);
     frameAnalysed = true;
     const float *xr = Xr[0].data(), *xi = Xi[0].data();
-    const double expect = kTwoPi * Ha / N;
-    const double toBin = N / (kTwoPi * Ha);
+    // Frequencies come from how far the phases moved since the frame phPrev is from: one hop, or in follow mode
+    // several short ones (phSpan)
+    const double span = phSpan > 0 ? phSpan : Ha;
+    const double expect = kTwoPi * span / N;
+    const double toBin = N / (kTwoPi * span);
     // Stored phases are zero after a reset, so the first frame is not special.
     float *__restrict fb = fbin.data(), *__restrict om = omega.data();
+    if (keepOmega) std::memcpy(omegaKeep.data(), om, sizeof(float) * NB);
     polar(NB, xr, xi, phPrev.data(), expect, mag.data(), ph.data(), om);
     const double toOmega = kTwoPi / N;
-    for (int k = 0; k < NB; k++) {
-        const float f = (float)(k + om[k] * toBin);
-        fb[k] = f;
-        om[k] = (float)(toOmega * f);
+    if (keepOmega) {
+        // A few samples since phPrev move the phases by too little to tell frequencies apart: keep the last ones
+        std::memcpy(om, omegaKeep.data(), sizeof(float) * NB);
+        for (int k = 0; k < NB; k++) fb[k] = (float)(om[k] / toOmega);
+    } else {
+        for (int k = 0; k < NB; k++) {
+            const float f = (float)(k + om[k] * toBin);
+            fb[k] = f;
+            om[k] = (float)(toOmega * f);
+        }
     }
     mag[0] *= 0.5f;
     mag[NB - 1] *= 0.5f;
@@ -741,9 +1032,9 @@ void Source::unitPeaks()
         }
         if (acc) peaks[nPeaks++] = k;
     }
-    // Nyquist is always a peak: the last accepted peak moves to the top bin
-    if (nPeaks == 0) peaks[nPeaks++] = top;
-    else peaks[nPeaks - 1] = top;
+    // Nyquist is always a peak, so that the top bins have one. It is added, not put in place of the last accepted
+    // peak: a lone tone is the last peak, and moved to the top bin its own bins would turn with the top bin's phase.
+    if (nPeaks == 0 || peaks[nPeaks - 1] != top) peaks[nPeaks++] = top;
     // each bin takes the peak nearest to F_k (ties to the lower one). One sweep finds the
     // nearest peak for every possible F_k.
     for (int t = 0, i = 0; t < N / 2; t++) {
@@ -765,7 +1056,7 @@ void Source::unitTrans()
     const int nR = nPeaks + 1;
     for (int i = 0; i < nR; i++) rEnew[i] = rEold[i] = rFlux[i] = rCnum[i] = 0;
 
-    const int L = std::min(N / (4 * Ha) + 1, std::max(2, (int)std::min<int64_t>(frameCount, 1 << 20)));
+    const int L = std::min({N / (4 * Ha) + 1, histCap - 1, std::max(2, (int)std::min<int64_t>(frameCount, 1 << 20))});
     const float *old = hist[((histHead - L) % histCap + histCap) % histCap].data();
     const double invN2 = 1.0 / ((double)N * N);
     double Etot = 0, EfcAll = 0, CfcAll = 0;
@@ -981,7 +1272,6 @@ void Source::unitRot(int c)
     }
     if (c == 0) {
         for (int i = 0; i < N; i++) olaW[(start + i) & olaMask] += prod[i];
-        lim.addFrame(start, prod.data(), N);
     }
 }
 
@@ -1028,6 +1318,10 @@ void Source::runUnitBody()
         break;
     case U_PULL:
         if (pullStep()) unitBeginPulled();
+        break;
+    case U_PLACE:
+        followPlace();
+        if (unit == U_PULL && pullStep()) unitBeginPulled();
         break;
     case U_ANA:
         unitAna(unitCh);
@@ -1100,9 +1394,14 @@ void Source::finishPass()
     rotStep = 0;
     unit = U_BEGIN;
     if (frameAnalysed) {
-        // end of analysis for this frame (also when freeze arrived mid-hop)
-        std::memcpy(phPrev.data(), ph.data(), sizeof(float) * NB);
-        std::memcpy(lPhPrev.data(), lPh.data(), sizeof(float) * lNB);
+        // end of analysis for this frame (also when freeze arrived mid-hop). A frame that kept the frequencies keeps
+        // phPrev too, so that the next one measures over both hops.
+        if (!keepOmega) {
+            std::memcpy(phPrev.data(), ph.data(), sizeof(float) * NB);
+            std::memcpy(lPhPrev.data(), lPh.data(), sizeof(float) * lNB);
+            lMcPrev = lMc;
+            phSpan = 0;
+        }
         std::memcpy(prevState.data(), state.data(), NB);
         frameCount++;
         frameAnalysed = false;
@@ -1136,14 +1435,15 @@ double Source::process(float **out, int n)
     if (n <= 0) return E;
     resyncsThisCall = 0;
     while (done < n) {
-        int m = std::min(kChunk, n - done);
+        // Follow mode places frames for the chunk ahead, so a short chunk keeps the delay it adds short
+        int m = std::min(follow() ? kFollowChunk : kChunk, n - done);
         // Read back as far as the FIFO keeps: past that, the stream restarts the way it is heard
         if (primed && rdir < 0 && !resyncPending && !canReadBack(m)) resyncPending = true;
         if (!primed || resyncPending) runUnit();
         // vocoder samples needed for m outputs. Reading back needs none ahead of the read point.
         auto needEnd = [&]() {
             double last = resPos + (rdir > 0 ? (m - 1) * q : 0.0);
-            return (int64_t)std::floor(last) + resHalf + 2 + lim.lookahead();
+            return (int64_t)std::floor(last) + resHalf + 2;
         };
         int guard = 0;
         bool stalled = false;
@@ -1160,8 +1460,10 @@ double Source::process(float **out, int n)
         credit += m * q * unitsPerHop() / std::max(1.0, hsNom);
         if (credit > 3.0 * unitsPerHop()) credit = 3.0 * unitsPerHop();
         const int64_t room = fifoMask + 1 - N - kChunk * (int64_t)kMaxQ;
+        // Follow mode places a frame, which fixes where it reads, only a share of a hop before its output is needed
         while (rdir > 0 && credit >= 1 && emitted < needEnd() + (int64_t)(2 * hsNom) + resHalf && !resyncPending &&
-               emitted - (int64_t)std::floor(resPos) < room) {
+               emitted - (int64_t)std::floor(resPos) < room &&
+               !(unit == U_PLACE && emitted - needEnd() > (int64_t)(kFollowEarly * N / 8))) {
             runUnit();
             credit -= 1;
         }
@@ -1170,7 +1472,7 @@ double Source::process(float **out, int n)
             for (int c = 0; c < C; c++) std::fill(out[c] + done, out[c] + done + m, 0.f);
         done += m;
         oNow += m;
-        if (!freeze) E = eBase + dir * rdir * v * (double)(oNow - oBase);
+        if (!freeze || follow()) E = eBase + (follow() ? eDir : dir * rdir) * v * (double)(oNow - oBase);
     }
     return E;
 }

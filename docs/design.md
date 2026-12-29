@@ -7,8 +7,8 @@ Bibby is the time-stretch engine intended to be used in a free and open-source D
 ## Signal path
 
 ```
-fill()  ->  front end  ->  low split  ->  phase vocoder  ->  limiter  ->  sinc resampler  ->  out
-            formant          |               ^    ^         (gain)         pitch
+fill()  ->  front end  ->  low split  ->  phase vocoder  ->  sinc resampler  ->  out
+            formant          |               ^    ^              pitch
             high-pass        +-> low vocoder +    |
                   |                               |
                   +-------->  grains (optional, highs only)
@@ -25,9 +25,7 @@ fill()  ->  front end  ->  low split  ->  phase vocoder  ->  limiter  ->  sinc r
    their onset. See below.
 4. **Grains** (`bibby_set_crisp`). Above a crossover (1.5 kHz up to 2x stretch) steady bins are
    taken from a time-domain grain stretcher. This keeps hits sharp.
-5. **Limiter** (`bibby_set_limiter`, off by default). A stretch can push peaks over full scale. When it is on, the vocoder output
-   passes a 20 ms lookahead limiter that keeps clipping the input already had. See below.
-6. **Resampler.** Pitch and varispeed are a resampling of the stretched signal. The vocoder
+5. **Resampler.** Pitch and varispeed are a resampling of the stretched signal. The vocoder
    stretches by `tempo change x pitch`, then the resampler brings the length back.
 
 Stereo is processed as a weighted mid/side pair (`M = 0.6L + 0.4R`, `S = 0.6L - 0.4R`) with one
@@ -221,41 +219,43 @@ read position slides back onto whole samples (at most 0.2 cents) and the resampl
 After a tempo change, a phase vocoder keeps phase offsets on steady material until an onset or a
 seek resets them. The level is right but the waveform is not a copy of the input.
 
-### A limiter that keeps the input's clipping
+### The output follows the position's path
+
+A host moves the position: a tempo fader, a platter, a pointer. The vocoder needs half a frame (N/2,
+46 ms at 4096) between reading input and sounding it, so a frame has to decide where to read before
+anyone knows where the position will be when it is heard. Aiming at where the position is going to
+be (follow mode off) is right only while the speed holds. A change of speed then shows as the sound
+running ahead or behind and gliding back, and a stop as the sound holding past where the position
+stopped, the overshoot a scrub cannot have.
+
+Follow mode (the default with the pitch lock on) does not guess. The engine keeps the position's
+path, a point at every change of speed (`Source::path`), and a frame reads where the position was
+one latency before the frame is heard. The latency is N/2 and a guard: a frame is placed only once
+the path is known up to the time it is heard, as late as the scheduler allows (`followPlace`).
+Its output hop comes from the path's speed there (`followBegin`), with the usual geometry for that
+speed, multi-pass included, so a steady path sounds exactly as the usual engine does. A frame
+reads to the path, or holds where the path is not moving on; where the path turned, the stream
+turns in place by reading the input the other way (`spliceTurn`), in the frame overlap, with no
+restart and no crossfade. So a change of speed is heard a latency later and then at once, a stop
+lands exactly on the stop, and a turn exactly on the turn.
+
+At a seek nothing is known about the path before it. While the position moves, the engine takes
+it to have moved at its speed all along: the stream starts at once at the seek point, and the
+position jumps a latency's worth of movement ahead, so the sound follows it from there.
+
+Frames a few dozen samples apart cannot measure frequencies over their own hop, so they are
+measured over the input since the last frame that could (`phSpan`). The low band's frames sit on
+its decimated grid, so it measures over the grid distance between the two frames, a whole number of
+low-rate samples, even when the input between them is not a multiple of the decimation.
+
+### No limiter
 
 The vocoder keeps the level of every component but not how their peaks line up, so a loud master
-comes out up to 5 dB over full scale at 1.5x. The engine has no way to know whether the host will
-clip it. It is off by default: it was first on by default, but comparisons against Elastique (which
-never limits and returns float above 1.0) showed the limiter burying and smearing snares. Its gain
-dips are 40 ms wide triangles, so a hit's peak is cut harder than its body. On dense metal it was
-engaged for most of the track (median gain -2.1 dB). A shorter window only trades level for flatter
-peaks, and a phase-based peak reduction tried offline cost too much CPU and left its own artifacts.
-So the default leaves headroom to the host's mixer, and the limiter stays for hosts that need a
-guarantee.
-
-The limiter is its own class (`src/limiter.h`, `src/limiter.cpp`). It sits between the overlap-add and the FIFO and works one sample at a time. A sample's wanted
-gain is the ceiling over its linked peak, the gain at each point is the minimum over 10 ms either
-side, and the output gain is the mean of that over the same span. Every value in the mean is at
-or below the sample's own wanted gain, so no peak stays above the ceiling, and the gain moves
-slowly enough not to distort bass. The FIFO keeps the raw samples. `render` applies the gain at the read
-position, so pitch shifts and the crossfade tail see the same signal. The price is a 20 ms
-lookahead: the vocoder runs that much further ahead of the output (`Limiter::lookahead()`, added to `needEnd` in `Source::process`).
-
-Material that was clipped to begin with should stay clipped, not be pulled down by 2 to 5 dB. The
-front end looks for hard clipping in the raw left and right channels (three or more equal samples
-at 0.9 or above, repeated at the same level within 100 ms), since the vocoder frame is a mid/side mix with the low band taken out and no
-longer has flat tops. A frame that contains clipping adds its window weight to the limiter's `clipWeight`, next to
-`olaW`, so the flag is smeared by the same overlap-add as the audio. A FIFO sample is "clipped" if
-at least half its weight came from such frames, which spreads the clipping about 45 ms either side.
-Those samples are not limited. They pass through a soft knee that starts 1 dB under the clip level
-and is flat at the clip level, so the vocoder's overshoot around a clipped passage goes back to a
-flat top. With no stretch and no pitch change nothing is flagged, so input within the ceiling passes
-unchanged. A square wave or a rectangular pulse that repeats at one level above 0.9 looks the same as clipping and gets the same treatment.
-
-One run of equal samples is not enough. Real music has them by chance (a loud unclipped track had
-five, at levels from 0.6 to 0.8), and a flagged frame is limited to its plateau level, which is a
-flat top at that level for 100 ms. Clipping repeats, so a run counts only when another one at the
-same level came within 100 ms, and the plateau has to be near full scale.
+comes out up to 5 dB over full scale at 1.5x. Bibby had an optional 20 ms lookahead limiter for
+that. Compared against Elastique (which never limits and returns float above 1.0) it buried and
+smeared snares: its gain dips were 40 ms wide, so a hit's peak was cut harder than its body, and on
+dense metal it was engaged for most of the track. Its lookahead also added to the latency. The
+host's mixer knows how loud the sum is, so the output is left unlimited.
 
 ## Cost
 

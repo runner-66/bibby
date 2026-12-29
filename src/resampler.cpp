@@ -63,8 +63,7 @@ void Source::captureTail(int fade)
         int64_t idx = rdir > 0 ? start + n : start + 1 - n;
         if (rdir < 0 && (idx < oldestKept() || idx >= emitted)) break;
         if (idx < emitted) {
-            const float g = lim.gain(idx);
-            for (int c = 0; c < C; c++) tail2[c][n] = fifo[c][idx & fifoMask] * g;
+            for (int c = 0; c < C; c++) tail2[c][n] = fifo[c][idx & fifoMask];
         } else if (idx < emitted + N && olaW[idx & olaMask] >= minW) {
             float norm = 1.0f / olaW[idx & olaMask];
             const float hbNorm = 1.0f / std::max(hbW[idx & olaMask], kMinWeight);
@@ -132,16 +131,6 @@ void Source::render(float **out, int off, int m)
                 sincPair(h, d, f, x0, x1, out[c][off + i], o1);
                 if (c + 1 < C) out[c + 1][off + i] = o1;
             }
-        }
-        if (lim.on()) {
-            // limiter gain at the read position, and the soft knee on clipped material
-            const float g = lim.gainAt(xi, frac);
-            const bool knee = lim.clippedAt(xi);
-            if (g != 1.f || knee)
-                for (int c = 0; c < C; c++) {
-                    const float y = out[c][off + i] * g;
-                    out[c][off + i] = knee ? lim.knee(y) : y;
-                }
         }
         resPos += rdir * q;
         if (q == 1.0 && frac != 0.0) {

@@ -109,6 +109,8 @@ function measure(samples) {
 
 const near = (actual, expected, tolerance) =>
   assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} is not within ${tolerance} of ${expected}`);
+// Where the sound is. With the pitch lock on, the playhead (position) runs a latency ahead of it while it moves.
+const heardAt = (processor) => processor.heard();
 
 const cases = [
   { name: "unchanged", settings: {}, hz: 440, moved: 2 },
@@ -126,7 +128,7 @@ for (const { name, settings, channels, hz, moved } of cases) {
     const result = measure(render(processor, 2));
     near(result.hz, hz, 1);
     near(result.rms, 0.354, 0.02);
-    near((processor.position - START) / RATE, moved, 0.05);
+    near((heardAt(processor) - START) / RATE, moved, 0.05);
   });
 }
 
@@ -153,7 +155,7 @@ test("loops at the end, or stops there", () => {
     send({ type: "play" });
     render(processor, 1);
     assert.equal(processor.playing, loop);
-    if (loop) near(processor.position / RATE, 0.5, 0.05);
+    if (loop) near(heardAt(processor) / RATE, 0.5, 0.05);
   }
 });
 
@@ -241,7 +243,7 @@ test("a track at another rate keeps its pitch and its own clock", () => {
   const from = processor.position;
   send({ type: "play" });
   near(measure(render(processor, 2)).hz, 440, 1);
-  near((processor.position - from) / half, 2, 0.05);
+  near((heardAt(processor) - from) / half, 2, 0.05);
   assert.equal(sent(processor, "ready")[0].rate, half);
 });
 
@@ -372,44 +374,114 @@ function drag(settings, path, seconds) {
 }
 
 const median = (values) => values.toSorted((a, b) => a - b)[values.length >> 1];
-const FAST = { scrubTime: 0.02, scrubRestart: 0.015 };
 const steady = (time) => (time < 0.2 ? 1 : Math.min(2, 1 + (time - 0.2)));
 
-test("a steady drag is heard close to the pointer, and with scrubRestart on it", () => {
-  const lags = {};
-  for (const [name, settings] of [["follower", {}], ["restarts", FAST]]) {
-    const { out, restarts } = drag(settings, steady, 1.6);
-    const positions = heard(out);
-    // How long ago the pointer was where the sound is now
-    const lag = median(
-      positions
-        .filter(({ time, track }) => time > 0.45 && time < 1.15 && Number.isFinite(track))
-        .map(({ time, track }) => time - (0.2 + track - 1)),
-    );
-    const onset = positions.find(({ time, track }) => time > 0.2 && track > 1.003).time - 0.203;
-    lags[name] = { lag, onset, restarts };
-  }
-  console.log(`  steady drag: ${JSON.stringify(lags, (_, v) => (typeof v === "number" ? +v.toFixed(3) : v))}`);
-  // Before the follower took the pointer's speed, the sound trailed by 93 ms and started 107 ms late. The playhead never
-  // runs ahead of the pointer, so the sound trails it by about the vocoder's half frame.
-  assert.ok(Math.abs(lags.follower.lag) < 0.06, `follower lag ${lags.follower.lag}`);
-  assert.ok(Math.abs(lags.restarts.lag) < 0.05, `restart lag ${lags.restarts.lag}`);
-  assert.ok(lags.restarts.onset < 0.03, `restart onset ${lags.restarts.onset}`);
-  // A start, a stop and a few corrections, not a restart at every pointer message
-  assert.ok(lags.restarts.restarts <= 5, `${lags.restarts.restarts} restarts`);
+test("a steady drag is heard close to the pointer, with no restart", () => {
+  const { out, restarts } = drag({}, steady, 1.6);
+  const positions = heard(out);
+  // How long ago the pointer was where the sound is now
+  const lag = median(
+    positions
+      .filter(({ time, track }) => time > 0.45 && time < 1.15 && Number.isFinite(track))
+      .map(({ time, track }) => time - (0.2 + track - 1)),
+  );
+  const onset = positions.find(({ time, track }) => time > 0.2 && track > 1.003).time - 0.203;
+  console.log(`  steady drag: heard ${(1000 * lag).toFixed(0)} ms behind the pointer, starts ${(1000 * onset).toFixed(0)} ms late`);
+  // Before the follower took the pointer's speed, the sound trailed by 93 ms and started 107 ms late. Now the sound
+  // trails the playhead by the half frame and a little (51 ms), and the playhead trails the pointer by half a message
+  // interval, so that it never runs past it.
+  assert.ok(Math.abs(lag) < 0.075, `lag ${lag}`);
+  assert.ok(onset < 0.09, `onset ${onset}`);
+  assert.equal(restarts, 0);
 });
 
-test("with scrubRestart a flick is heard at the pointer sooner", () => {
+test("a flick is heard at the pointer a latency or so after it", () => {
   const flick = (time) => (time < 0.2 ? 1 : 1.3);
-  const landed = {};
-  for (const [name, settings] of [["follower", {}], ["restarts", FAST]]) {
-    const { out } = drag(settings, flick, 1);
-    const at = heard(out).find(({ time, track }) => time > 0.2 && Math.abs(track - 1.3) < 0.005);
-    landed[name] = at ? at.time - 0.2 : Infinity;
+  const { out } = drag({}, flick, 1);
+  const at = heard(out).find(({ time, track }) => time > 0.2 && Math.abs(track - 1.3) < 0.005);
+  const landed = at ? at.time - 0.2 : Infinity;
+  console.log(`  flick lands after ${(1000 * landed).toFixed(0)} ms`);
+  assert.ok(landed < 0.2, `${landed} s`);
+});
+
+// Drags along `path` with the pitch lock on and, after every quantum, notes the pointer, the playhead and where the
+// sound is (the playhead plus the measured heard offset, web_stat 4)
+function follow(path, seconds) {
+  const { processor, send } = create();
+  send({ type: "load", channels: [chirp, chirp] });
+  send({ type: "settings", settings: { gain: 1 } });
+  send({ type: "seek", position: path(0) * RATE });
+  let restarts = 0;
+  const seek = processor.seek.bind(processor);
+  processor.seek = (position) => {
+    restarts++;
+    seek(position);
+  };
+  const trace = [];
+  let next = 0;
+  for (let n = 0; n < (seconds * RATE) / 128; n++) {
+    const time = (n * 128) / RATE;
+    if (time >= next) {
+      send({ type: "scrub", position: path(time) * RATE, slack: 0 });
+      next += 1 / 60;
+    }
+    render(processor, 128 / RATE);
+    const sound = processor.position + processor.wasm.web_stat(processor.source, 4);
+    trace.push({ time: time + 128 / RATE, pointer: path(time), sound: sound / RATE });
   }
-  console.log(`  flick lands after ${(1000 * landed.follower).toFixed(0)} ms, with restarts ${(1000 * landed.restarts).toFixed(0)} ms`);
-  assert.ok(landed.restarts < 0.07, `${landed.restarts} s`);
-  assert.ok(landed.restarts < landed.follower);
+  const turns = processor.wasm.web_stat(processor.source, 5);
+  return { processor, trace, restarts, turns };
+}
+
+test("a drag that stops is never heard past the pointer, and rests on it", () => {
+  const { processor, trace, restarts } = follow(steady, 1.8);
+  // The pointer stops at 2 s of track at 1.2 s
+  const past = Math.max(...trace.filter(({ time }) => time > 1.2).map(({ sound }) => sound - 2));
+  const ahead = Math.max(...trace.map(({ pointer, sound }) => sound - pointer));
+  const rest = trace.at(-1).sound - 2;
+  console.log(`  follow stop: ${(1000 * past).toFixed(2)} ms past the stop at most, rests ${(1000 * rest).toFixed(2)} ms off`);
+  assert.ok(past <= 0.5 / RATE, `${past} s past the stop`);
+  assert.ok(ahead <= 0.5 / RATE, `${ahead} s ahead of the pointer`);
+  assert.ok(Math.abs(rest) <= 1 / RATE, `rests ${rest} s off`);
+  assert.equal(restarts, 0);
+  assert.equal(resyncs(processor), 0);
+});
+
+test("a back and forth drag turns in the stream, with no restart or resync", () => {
+  const wobble = (time) => 1.5 + 0.15 * Math.sin(2 * Math.PI * 1.5 * time);
+  const { processor, trace, restarts, turns } = follow(wobble, 2.2);
+  const span = trace.filter(({ time }) => time > 0.4);
+  // The sound swings between the pointer's turning points, never out past them
+  const out = Math.max(...span.map(({ sound }) => Math.max(sound - 1.65, 1.35 - sound)));
+  console.log(`  follow wobble: ${turns} turns, ${(1000 * out).toFixed(2)} ms out past the pointer's swing at most`);
+  assert.ok(out <= 0.5 / RATE, `${out} s out past the swing`);
+  assert.ok(turns >= 5, `${turns} turns`);
+  assert.equal(restarts, 0);
+  assert.equal(resyncs(processor), 0);
+});
+
+test("fftSize remakes the engine at that frame where the sound is, and a size it refuses gets the default", () => {
+  const { processor, send } = start();
+  send({ type: "play" });
+  render(processor, 0.2);
+  const fft = () => processor.wasm.bibby_fft_size(processor.source);
+  assert.equal(fft(), 4096);
+  const latency = processor.wasm.bibby_latency(processor.source);
+  const before = heardAt(processor);
+  send({ type: "settings", settings: { fftSize: 1024 } });
+  const at = heardAt(processor);
+  near(at, before, 1);
+  assert.equal(fft(), 1024);
+  assert.ok(processor.wasm.bibby_latency(processor.source) < latency / 2);
+  const after = render(processor, 0.3);
+  near(heardAt(processor) - at, 0.3 * RATE, 256);
+  assert.ok(rms(after.slice(4096)) > 0.1, "it plays on");
+  send({ type: "settings", settings: { fftSize: 16384 } });
+  assert.equal(fft(), 4096);
+  // A new track is made at the size too
+  send({ type: "settings", settings: { fftSize: 512 } });
+  send({ type: "load", channels: [tone(RATE), tone(RATE)] });
+  assert.equal(fft(), 512);
 });
 
 test("scrubTime sets how quickly the playhead closes in on a pointer at rest", () => {
@@ -427,25 +499,19 @@ test("scrubTime sets how quickly the playhead closes in on a pointer at rest", (
   assert.ok(closed[0.01] > 2 * closed[0.08], JSON.stringify(closed));
 });
 
-test("with scrubRestart a back and forth drag follows the pointer without restarting at every message", () => {
+test("a back and forth drag follows the pointer, a latency late", () => {
   const wobble = (time) => 1.5 + 0.15 * Math.sin(2 * Math.PI * 1.5 * time);
-  const { out, restarts } = drag(FAST, wobble, 2.2);
+  const { out, restarts } = drag({}, wobble, 2.2);
   const positions = heard(out).filter(({ time, track }) => time > 0.4 && Number.isFinite(track));
   const error = positions.reduce((sum, { time, track }) => sum + Math.abs(track - wobble(time)), 0) / positions.length;
   console.log(`  back and forth: ${(1000 * error).toFixed(1)} ms off on average, ${restarts} restarts in 2.2 s`);
   // The sound trails the pointer by about the half frame, which a swinging pointer turns into an error of that size
   assert.ok(error < 0.07, `${error} s off`);
-  // 132 pointer messages: a restart for a start and a stop or so, not for every message
-  assert.ok(restarts <= 5, `${restarts} restarts`);
+  assert.equal(restarts, 0);
 });
 
-test("with scrubRestart a drag that stops rests where the pointer stopped", () => {
-  const { processor } = drag(FAST, steady, 1.6);
-  near(processor.position / RATE, 2, 0.002);
-});
-
-test("a slow jittery reverse drag with scrubRestart does not restart over and over", () => {
-  const { processor, send } = start(FAST);
+test("a slow jittery reverse drag neither restarts nor resyncs", () => {
+  const { processor, send } = start();
   let seed = 7;
   const noise = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
   const origin = 12 * RATE;
@@ -462,9 +528,9 @@ test("a slow jittery reverse drag with scrubRestart does not restart over and ov
     render(processor, 384 / RATE);
   }
   console.log(`  ${resyncs(processor)} resyncs and ${restarts} restarts in 4 s of slow reverse scrubbing`);
-  assert.ok(resyncs(processor) <= 3, `${resyncs(processor)} resyncs`);
-  // A pixel at a time is a real jump in speed, from holding to about 0.6x, so these restart: about 10 a second
-  assert.ok(restarts <= 60, `${restarts} restarts`);
+  // A pixel at a time is a real jump in speed, from holding to about 0.6x: the sound holds and goes on in the stream
+  assert.equal(resyncs(processor), 0);
+  assert.equal(restarts, 0);
   assert.ok(processor.position < origin - 0.3 * RATE, "it went backwards");
 });
 

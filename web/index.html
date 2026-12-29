@@ -79,6 +79,16 @@
         <input id="gain" type="range" min="-24" max="0" step="0.5" value="-3">
         <output for="gain"></output>
 
+        <label for="fftSize">FFT frame</label>
+        <select id="fftSize">
+          <option value="0" selected>Default</option>
+          <option value="4096">4096</option>
+          <option value="2048">2048</option>
+          <option value="1024">1024</option>
+          <option value="512">512</option>
+        </select>
+        <output id="fftTime" for="fftSize"></output>
+
         <label for="buffer">Audio buffer</label>
         <select id="buffer">
           <option value="interactive">Small</option>
@@ -92,15 +102,17 @@
       <div class="switches">
         <label class="check"><input id="pitchLock" type="checkbox" checked> Pitch lock (speed changes tempo only)</label>
         <label class="check"><input id="formantHold" type="checkbox"> Formant hold</label>
-        <label class="check"><input id="limiter" type="checkbox"> Limiter</label>
       </div>
-      <p class="hint">Double-click a slider to put it back to its default. Space plays and pauses.</p>
+      <p class="hint">Double-click a slider to put it back to its default. Space plays and pauses. The white line is the
+        playhead, the orange one where the sound is.</p>
 
       <dl class="meters">
         <div><dt>Peak</dt><dd id="peak">silent</dd></div>
         <div><dt>FFT size</dt><dd id="fft"></dd></div>
         <div><dt>Latency</dt><dd id="latency"></dd></div>
+        <div><dt>Heard</dt><dd id="heard"></dd></div>
         <div><dt>Resyncs</dt><dd id="resyncs">0</dd></div>
+        <div><dt>Turns</dt><dd id="turns">0</dd></div>
         <div><dt>Stalls</dt><dd id="stalls">0</dd></div>
       </dl>
     </section>

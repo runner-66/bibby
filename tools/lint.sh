@@ -42,7 +42,7 @@ have=$(clang-format --version | sed -n 's/.*version \([0-9.]*\).*/\1/p')
 if [ "${have%%.*}" != "${want%%.*}" ]; then
   echo "note: clang-format $have here, CI uses $want (tools/lint-requirements.txt). Differences may be the version." >&2
 fi
-FILES=$(git ls-files 'src/*.cpp' 'src/*.h' 'include/*.h' 'cli/*.cpp' 'bench/*.cpp' 'tests/*.cpp'; ls web/host.cpp; ls src/limiter.* 2>/dev/null)
+FILES=$(git ls-files 'src/*.cpp' 'src/*.h' 'include/*.h' 'cli/*.cpp' 'bench/*.cpp' 'tests/*.cpp'; ls web/host.cpp)
 FILES=$(echo "$FILES" | sort -u)
 # The test app's JNI code needs the NDK's headers, so clang-tidy leaves it out and clang-format checks it
 FORMAT_ONLY=$(ls android/app/src/main/cpp/*.cpp)

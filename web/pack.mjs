@@ -24,7 +24,9 @@
 
 // Stages the npm package: node web/pack.mjs [out-dir] [wasm]
 // Defaults: build-npm/ and build-wasm/bibby_worklet.wasm at the top of the repository. The version comes from
-// CMakeLists.txt. `npm pack build-npm` or `npm publish build-npm` takes it from there.
+// CMakeLists.txt, or from BIBBY_NPM_VERSION, which may only add a pre-release suffix to it (0.4.0-rc1 for 0.4.0): a
+// release tag with a suffix must not take the plain version, which npm never lets be used again.
+// `npm pack build-npm` or `npm stage publish build-npm` takes it from there.
 
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -33,8 +35,12 @@ const root = new URL("../", import.meta.url);
 const out = new URL(`${process.argv[2] ?? "build-npm"}/`, new URL(`file://${process.cwd()}/`));
 const wasm = process.argv[3] ? new URL(process.argv[3], new URL(`file://${process.cwd()}/`)) : new URL("build-wasm/bibby_worklet.wasm", root);
 
-const version = readFileSync(new URL("CMakeLists.txt", root), "utf8").match(/project\(bibby VERSION (\S+)/)?.[1];
-if (!version) throw new Error("No project version in CMakeLists.txt");
+const project = readFileSync(new URL("CMakeLists.txt", root), "utf8").match(/project\(bibby VERSION (\S+)/)?.[1];
+if (!project) throw new Error("No project version in CMakeLists.txt");
+const version = process.env.BIBBY_NPM_VERSION || project;
+if (version !== project && !version.startsWith(`${project}-`)) {
+  throw new Error(`BIBBY_NPM_VERSION ${version} is not ${project} or ${project} with a pre-release suffix`);
+}
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });

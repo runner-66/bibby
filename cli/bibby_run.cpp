@@ -216,7 +216,6 @@ void usage()
                  "  --formant-ratio F    pass F as the raw formant argument (envelope moves by pitch/F)\n"
                  "  --crisp A            0..1, how much of the highs is stretched as short grains (default 0)\n"
                  "  --out-rate HZ        output sample rate (default = input rate)\n"
-                 "  --limit C            output ceiling, linear, 0 = off (default 0). On, it can soften drums\n"
                  "  --block N            frames per process call (default 512)\n"
                  "  --first-block N      frames in the first process call only\n"
                  "  --time-ratio R       raw time ratio (0 = freeze); --stretch then only sets the length\n"
@@ -244,7 +243,6 @@ int main(int argc, char **argv)
     bool formantOn = false;
     double crisp = 0;
     float p6 = 0.1f;
-    double ceil = 0.0;  // limiter off, like the reference. Writes float, so peaks above 1.0 are kept
     const char *logPath = nullptr, *posPath = nullptr;
     for (int i = a0 + 2; i < argc; i += 2) {  // every option takes one value
         const char *a = argv[i];
@@ -269,7 +267,6 @@ int main(int argc, char **argv)
             formantOn = true;
         } else if (!std::strcmp(a, "--crisp")) crisp = x;
         else if (!std::strcmp(a, "--out-rate")) outRate = x;
-        else if (!std::strcmp(a, "--limit")) ceil = x;
         else if (!std::strcmp(a, "--block")) block = (int)x;
         else if (!std::strcmp(a, "--first-block")) firstBlock = (int)x;
         else if (!std::strcmp(a, "--time-ratio")) {
@@ -317,7 +314,6 @@ int main(int argc, char **argv)
     double formant = !formantOn ? 1.0 : formantRaw > 0 ? formantRaw : pitch * std::pow(2.0, -formantSt / 12.0);
     bibby_set_ratios(src, timeRatio, pitch, formant);
     bibby_set_crisp(src, crisp);
-    bibby_set_limiter(src, ceil);
     bibby_seek(src, 0.0);
 
     int64_t target = (int64_t)std::ceil(in.frames * stretch * outRate / in.rate);
@@ -340,12 +336,16 @@ int main(int argc, char **argv)
             bibby_stats st;
             st.struct_size = (int)sizeof st;
             bibby_get_stats(src, &st);
-            std::fprintf(stderr, "INTERNALS lat=%d N=%d Ha=%d passes=%d r=%g drift=%g\n", bibby_latency(src),
-                         st.fft_size, st.analysis_hop, st.passes, st.factor, st.drift);
+            std::fprintf(stderr, "INTERNALS lat=%d N=%d Ha=%d passes=%d r=%g heard=%g\n", bibby_latency(src),
+                         st.fft_size, st.analysis_hop, st.passes, st.factor, st.heard);
         }
         if (pos) std::fprintf(pos, "%lld %.3f %.3f\n", (long long)done, rp, rp0);
         done += n;
-        if (rp >= in.frames + 0.5 * in.rate && done >= target) break;
+        // Ends half a second after the sound passes the input's end. The position runs a latency ahead of the sound.
+        bibby_stats now;
+        now.struct_size = (int)sizeof now;
+        bibby_get_stats(src, &now);
+        if (rp + now.heard >= in.frames + 0.5 * in.rate && done >= target) break;
     }
     bibby_stats st;
     st.struct_size = (int)sizeof st;

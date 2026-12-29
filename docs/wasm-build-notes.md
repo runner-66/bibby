@@ -25,9 +25,11 @@ Done:
   source. Most loads then skip the 15 to 25 ms create.
 - `BIBBY_WASM_MEMORY` cache option for the heap size.
 - The npm package is staged by `web/pack.mjs` (version from `CMakeLists.txt`), packed by CI on every
-  push (the `bibby-npm` artifact), and attached to each release as a tarball. `bibby@0.2.0` is on npm
-  (published by hand). Each version tag publishes from `release.yml` with npm trusted publishing (no
-  token), which needs the package's npm settings to name this repository and `release.yml`.
+  push (the `bibby-npm` artifact), and attached to each release as a tarball. `bibby@0.2.0` was
+  published by hand and 0.3.0 staged by hand. From 0.4.0 each version tag stages the package on npm
+  from `release.yml`, once every build of the release has passed, with npm trusted publishing (no
+  token): the package's npm settings name this repository and `release.yml` as a publisher that may
+  only stage. A maintainer then approves the staged version, with 2FA, to publish it.
 
 Still open:
 - **`bibby_create` is slow in wasm** (15 to 25 ms). `measure()` builds the whole source once to
@@ -57,8 +59,7 @@ Still open:
      file's own rate and plays at the AudioContext rate cannot say so.
    - `kBlock = 1024` output frames per call is fine, but it is not documented as part of the API.
    - Exports differ between the two targets: `bibby_web` lacks `bibby_set_ratios` and
-     `bibby_get_stats` (only `web_stat` reaches two counters), and `bibby_wasm` lacks
-     `bibby_set_limiter`.
+     `bibby_get_stats` (only `web_stat` reaches two counters).
 3. **There is no package.** `web/worklet.js` mixes engine hosting with demo concerns (loop,
    settings object, meters). An app has to copy it and maintain a fork.
 4. **Start-up cost sits in the worklet constructor.**
@@ -78,7 +79,7 @@ Still open:
    - `web_create(channels, in_rate, out_rate, xfade)`.
    - Raise or remove the channel cap (or document "downmix to 2 first" and return a distinct error
      code).
-   - Export the same C API surface from both targets: `set_ratios`, `set_limiter`, `get_stats`.
+   - Export the same C API surface from both targets: `set_ratios`, `get_stats`.
    - Expose the output block size as a constant export (`web_block_size()`).
 3. **Make a reusable worklet** (`web/bibby-processor.js` or similar), with no imports so a bundler
    can serve it verbatim:

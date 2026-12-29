@@ -32,9 +32,13 @@
 //          -> resampler by pitch * inRate/outRate -> host output
 //
 // Design points:
-//   * Position control runs once per analysis hop and measures drift against the output
-//     index where that frame lands, so output does not depend on host block size.
-//     Drift excludes the N/2 pre-roll, so any driftTol works at every rate.
+//   * Position control runs once per frame, from where its output lands, so output does not
+//     depend on host block size. By default (follow mode) a frame reads where the position
+//     was one latency before it is heard, from the position's recorded path, as late as it
+//     can, so nothing is guessed: stops and turns land exactly, a latency late. Without
+//     it (bibby_set_follow 0, and always with the pitch lock off) a frame aims where the
+//     position will be when it is heard, and the factor glides out the error.
+//     Errors exclude the N/2 pre-roll, so any driftTol works at every rate.
 //   * The synthesis hop is floor(Ha*r) with the fraction carried forward, and phases advance
 //     by the real hop, so there is no flat pitch error.
 //   * Hysteresis on every geometry boundary, including the 6.0 multi-pass switch.
@@ -46,7 +50,6 @@
 //   engine.cpp   configuration, geometry and windows, analysis and synthesis units, scheduler
 //   frontend.cpp formant warp and the high-passed copy, ahead of the engine
 //   grains.cpp   crisp highs
-//   limiter.h/cpp  the output ceiling and the clipping kept from the input (its own class)
 //   lowband.cpp  the low band's vocoder and the kick lock
 //   resampler.cpp sinc resampler and the crossfade tail
 //   api.cpp      the C API
@@ -68,7 +71,6 @@
 #include "arena.h"
 #include "dsp.h"
 #include "fft.h"
-#include "limiter.h"
 
 #ifdef BIBBY_PROFILE
 #include <chrono>
@@ -89,7 +91,7 @@ enum ProfSlot {
     P_CALL,    // the rest of bibby_process: scheduling, position control
     P_BEGIN,   // unitBegin without what follows
     P_FRONT,   // front end: formant stage and the high-passed copy
-    P_EMIT,    // overlap-add to FIFO, channel transform back, limiter
+    P_EMIT,    // overlap-add to FIFO, channel transform back
     P_ANA,     // analysis FFTs
     P_POLAR,   // magnitudes, phases, frequencies
     P_PEAKS,   // peak picking
@@ -177,6 +179,15 @@ struct Source {
     static constexpr double kLowFollow = 0.29;     // main bins below this * lM / 2 take the low path's phase (1.6 kHz)
     static constexpr double kKickBelowHz = 120.0;  // a kick has most of its onset energy below this
     static constexpr double kDenseHz = 100.0;      // low band: harmonics closer than this keep the long window
+    // Position control: the drift falls off with this time constant, in frames of output (N samples), and a hop
+    // closes at most this share of it
+    static constexpr double kGlideTau = 0.5;
+    static constexpr double kGlideMax = 0.5;
+    static constexpr double kFollowShare = 0.5;   // follow mode: share of a frame's error the next frame closes
+    static constexpr double kFollowStill = 1e-6;  // follow mode: input per vocoder sample under which the path is held
+    static constexpr double kFollowEarly =
+        0.25;                                // follow mode: a frame is placed up to this share of N/8 before it is due
+    static constexpr int kFollowChunk = 64;  // follow mode: output frames per inner render step
     // ---- configuration ----
     bibby_fill_fn fill = nullptr;
     void *user = nullptr;
@@ -226,12 +237,92 @@ struct Source {
     double hsNom = 1;
     double olaGain = 1;
     int lastHs = 0;
-    double lastDrift = 0;
+    // Where each recent frame sits: its vocoder index and input position. The output between two frames is the
+    // input between them, so this maps the resampler's read point to the input position being heard.
+    static constexpr int kMap = 1024;
+    int64_t mapS[kMap] = {};
+    double mapA[kMap] = {};
+    int mapHead = 0, mapCount = 0;
+    void mapPush()
+    {
+        mapHead = (mapHead + 1) & (kMap - 1);
+        mapS[mapHead] = sCur;
+        mapA[mapHead] = aCur;
+        mapCount = std::min(mapCount + 1, kMap);
+    }
+    // Input position of the output at vocoder index s
+    double inputAt(double s) const;
+
+    // ---- follow mode (bibby_set_follow) ----
+    // The output follows the position's path one latency (N/2 at the vocoder, latency() output samples) late,
+    // instead of running ahead to meet it. Every frame is put where the position was one latency before the frame
+    // is heard, which is read back from the path below, so a change of speed is never guessed at. The stream holds
+    // only once it is where the position stopped, and turns by reading the input the other way, both in the frame
+    // overlap, with no restart and no crossfade.
+    bool followOn = true;      // asked for by the host (bibby_set_follow)
+    bool followLocked = true;  // bibby_set_deck: pitch lock on. A record (lock off) already follows exactly.
+    bool follow() const { return followOn && followLocked; }
+    void setFollow(bool on, bool locked);
+    void setFollowLocked(bool locked)
+    {
+        if (locked != followLocked) setFollow(followOn, locked);
+    }
+    int eDir = 1;              // the way the position moves, last set while not held
+    bool warmPending = false;  // primed frozen: the warm-up hop of unitBegin has not run yet
+    // The position's path: (output frame, position, signed speed from there on), a point at every change of speed
+    static constexpr int kPath = 1024;
+    struct PathPoint {
+        int64_t o = 0;
+        double e = 0, sv = 0;
+    };
+    PathPoint path[kPath];
+    int pathHead = 0, pathCount = 0;
+    void pathPush(int64_t o, double e, double sv)
+    {
+        if (pathCount > 0 && path[pathHead].o == o) {
+            path[pathHead] = {o, e, sv};
+            return;
+        }
+        pathHead = (pathHead + 1) & (kPath - 1);
+        path[pathHead] = {o, e, sv};
+        pathCount = std::min(pathCount + 1, kPath);
+    }
+    double signedSpeed() const { return timeRatio == 0.0 ? 0.0 : eDir * v; }
+    // The position at output frame t (fractional, since the seek), from the path: before it, as if it had moved at
+    // its first speed, after it at the speed now
+    double pathAt(double t) const;
+    int pathSegment(double t) const;  // the point whose straight piece holds output frame t (pathCount > 0)
+    void shiftPath(double by);        // moves the position and its whole path along the track
+    // Follow mode places a frame at most this many vocoder samples before its output is needed (see process): the
+    // part of the delay beyond N/2 that keeps it from ever guessing where the path goes
+    double followGuard() const { return kFollowEarly * N / 8 + (kFollowChunk - 1) * q + resHalf + 2; }
+    // Where follow mode wants the input at vocoder index s: the position its delay before s is heard
+    double followTime(double s) const { return (double)oNow + (s - resPos - H2 - followGuard()) / q; }
+    double followTarget(double s) const { return pathAt(followTime(s)); }
+    // Follow mode's unitBegin: when the next frame (or the next pass of this one) is heard
+    void followBegin();
+    // Unit U_PLACE, as late as kFollowEarly allows: where that frame reads (on, held, or turned), then its pull
+    void followPlace();
+    void placeAt(int ha);  // the frame reads `ha` on from the last one, or holds (ha < 1)
+    void placeFinish();    // the rest of followPlace, once the hop's input is in pullBuf
+    bool placing = false;  // the pull under way is followPlace's
+    int geoHa = 0,
+        geoPasses = 1;  // follow mode's geometry for the path's speed (chooseGeometry), kept for its hysteresis
+    double geometryMaxFactor(int ha, int k) const;  // the largest factor chooseGeometry gives hop ha and k passes
+    double followHa = 0;                            // the input that geometry takes per frame (all its passes)
+    double followW = 0;      // the path's input per vocoder sample at the last hop that moved, times the passes
+    bool keepOmega = false;  // too little input since phPrev's frame to measure frequencies by: keep the last ones
+    double phSpan = 0;       // follow mode: input samples since the frame phPrev is from, this frame's hop included
+    // Turn the stream round in place: the input is read the other way from aNew on, and the frame overlap-adds onto
+    // the old stream's last ones
+    void spliceTurn(double aNew);
+    void resetAnalysis();  // forgets what earlier frames measured: for prime and spliceTurn
+
     bool frameAnalysed = false;  // the current (virtual) frame ran polar analysis
     bool bypassPeaks = false;
 
     // scheduler
-    enum Unit { U_BEGIN, U_ANA, U_POLAR, U_PEAKS, U_TRANS, U_PHASE, U_BAND, U_ROT, U_PULL };
+    enum Unit { U_BEGIN, U_ANA, U_POLAR, U_PEAKS, U_TRANS, U_PHASE, U_BAND, U_ROT, U_PULL, U_PLACE };
     Unit unit = U_BEGIN;
     int unitCh = 0;
     int rotStep = 0;  // within U_ROT, for channel unitCh: 0 grains, 1 rotate and overlap-add, 2 grain band, 3 low band
@@ -256,6 +347,7 @@ struct Source {
     Vec<float> Rr, Ri;     // ramp spectrum (channel 0)
     Vec<float> tmp, tmp2;  // [N]
     Vec<float> mag, ph, phPrev, fbin, omega, phs;
+    Vec<float> omegaKeep;      // unitPolar: the frequencies kept over a hop too short to measure them (follow mode)
     Vec<float> rotc, rots;     // per-bin rotation (with gain)
     Vec<double> rotTh;         // per-bin rotation angle, before rotate()
     Vec<float> rotG, rotBase;  // its gain, and the phase it adds to
@@ -358,7 +450,9 @@ struct Source {
     RealFFT lFft;
     Row<const float> lWa{};  // [lM] analysis window
     Vec2<float> lFrame, lXr, lXi;
-    Vec<float> lMag, lPh, lPhPrev, lOmega, lPhs, lRotc, lRots, lPeakTh, lOut;
+    Vec<float> lMag, lPh, lPhPrev, lOmega, lOmegaKeep, lPhs, lRotc, lRots, lPeakTh, lOut;
+    static constexpr int64_t kNoFrame = INT64_MIN;
+    int64_t lMc = 0, lMcPrev = kNoFrame;  // low-rate centres of the frame analysed last and of lPhPrev's
     Vec<float> lYr, lYi;
     Vec<float> lTh;  // [lNB] this path's own rotation per bin
     // onset decisions below lMirror, the main path's rules on this path's frames
@@ -416,7 +510,6 @@ struct Source {
     Vec<float> olaW;                // [2N] accumulated window product, for normalization
     int olaMask = 0;
 
-    Limiter lim;       // output ceiling that keeps the input's own clipping (limiter.h)
     Vec2<float> fifo;  // [C][F]
     int64_t fifoMask = 0;
     Vec2<float> pullBuf;  // [C][N]
@@ -445,7 +538,7 @@ struct Source {
     int tailLeft = 0, tailTotal = 0;
 
     // stats
-    int64_t pulls = 0, resyncs = 0, stalls = 0;
+    int64_t pulls = 0, resyncs = 0, stalls = 0, turns = 0;
 
     // ===================================================================================
     bool init(bibby_fill_fn f, void *u, int channels, double inR, double outR, float minF, int dTol, int xf,
@@ -469,7 +562,12 @@ struct Source {
     // Geometry
     static int hopIndex(double r);
 
-    void chooseGeometry(double rNew);
+    struct Geometry {
+        int ha = 0, passes = 1;  // input hop per frame, and output hops (passes) per frame
+    };
+    // The geometry for factor rNew, with hysteresis around prev (prev.ha 0: none)
+    Geometry geometryFor(double rNew, Geometry prev) const;
+    void chooseGeometry(double rNew);  // geometryFor from Ha and passes, into them
 
     void updateWindows(double rw, bool frozen);
 
@@ -564,8 +662,7 @@ struct Source {
     static constexpr int kLowBlk = 256;  // positions per lowInterpBlock call
     static constexpr int kLowTile = 64;  // outputs of one phase per tile in lowInterpBlock
     Vec2<float> lBlk;                    // [C][kLowBlk], also emitUpTo's output span
-    Vec<float> eNorm, eHbNorm, ePeak;    // [kLowBlk] emitUpTo: per sample OLA norms and linked peak
-    Vec<uint8_t> eMasked;                // [kLowBlk] emitUpTo: the limiter's mask per sample
+    Vec<float> eNorm, eHbNorm;           // [kLowBlk] emitUpTo: per sample OLA norms
     Vec<float> lBlkX;                    // one channel's span of the ring
 
     // Frame of the low band around the current frame centre, every channel .
@@ -574,6 +671,7 @@ struct Source {
     // Windowed frame of the low band centred on low-rate position u, every channel, into X.
     // The fraction of u is applied in the spectrum, so the frame is centred on u exactly.
     void lowFrameAt(double u, Vec2<float> &Xr_, Vec2<float> &Xi_);
+    void lowShift(float *xr, float *xi, double eps) const;  // turns a low-band spectrum's phases eps samples on
 
     // Low-band onsets (K1): the energy of a 2.9 ms block jumps 6 dB over the last 35 ms and is
     // within 40 dB of the recent peaks. The onset is the first sample near the jump that reaches
@@ -708,6 +806,7 @@ struct Source {
         if (resyncPending) return 10;
         if (!primed) return 9;
         if (unit == U_ROT) return rotStepNow() == 0 ? 13 : rotStepNow() == 1 ? 7 : rotStepNow() == 2 ? 11 : 12;
+        if (unit == U_PLACE) return 0;
         return (int)unit;
     }
 #endif
@@ -721,7 +820,7 @@ struct Source {
 
     void render(float **out, int off, int m);
 
-    int latency() const { return (int)std::lround(H2 / q); }
+    int latency() const { return (int)std::lround(follow() ? (H2 + followGuard()) / q : H2 / q); }
 };
 
 // Called for every sample from more than one source file, so they are defined here to be inlined.

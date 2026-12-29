@@ -29,7 +29,10 @@ jobs:
           ninja -C build
       - run: build/bibby_tests
       - name: Install rules
-        run: cmake --install build --prefix "$PWD/install" && test -f install/include/bibby.h
+        run: |
+          cmake --install build --prefix "$PWD/install"
+          test -f install/include/bibby.h
+          test -f install/lib/cmake/bibby/bibbyConfigVersion.cmake || test -f install/lib64/cmake/bibby/bibbyConfigVersion.cmake
 
   sanitizers:
     runs-on: ubuntu-latest
@@ -79,13 +82,45 @@ jobs:
         with:
           path: site
 
+  # arm64 is cross-compiled on x64 and not run, as in release.yml
   windows:
     runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [x64, ARM64]
     steps:
       - uses: actions/checkout@v6.0.3
-      - run: cmake -B build -A x64 -DBIBBY_BUILD_SHARED=ON
+      - run: cmake -B build -A ${{ matrix.arch }} -DBIBBY_BUILD_SHARED=ON
       - run: cmake --build build --config Release
-      - run: build/Release/bibby_tests.exe
+      - if: matrix.arch == 'x64'
+        run: build/Release/bibby_tests.exe
+
+  # The universal (arm64 and x86_64) build release.yml makes. The tests run on the runner's own architecture.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Build with warnings as errors
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBIBBY_WERROR=ON -DBIBBY_BUILD_SHARED=ON \
+                "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build --parallel
+      - run: build/bibby_tests
+
+  # The library for iOS devices and the simulator, as release.yml builds them for the XCFramework
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Build with warnings as errors
+        run: |
+          cmake -B build-device -DCMAKE_BUILD_TYPE=Release -DBIBBY_WERROR=ON -DCMAKE_SYSTEM_NAME=iOS \
+                -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+          cmake --build build-device --parallel --target bibby
+          cmake -B build-sim -DCMAKE_BUILD_TYPE=Release -DBIBBY_WERROR=ON -DCMAKE_SYSTEM_NAME=iOS \
+                -DCMAKE_OSX_SYSROOT=iphonesimulator "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
+                -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+          cmake --build build-sim --parallel --target bibby
 
   # The library for every Android ABI, with warnings as errors. Only libbibby.so's C API may be exported, so that
   # another native library in the same app cannot end up calling the engine's copy of the C++ runtime or the

@@ -59,20 +59,20 @@ constexpr int kDecks = 4;        // decks in the live mix
 constexpr int kMaxCopies = 6;    // engines per deck, the audible one included
 constexpr double kMaxSpeed = 8;  // fastest scrub
 // The scrub follower, the same as web/bibby-processor.js (see there for why each is what it is)
-constexpr double kScrubTime = 0.04;     // seconds the playhead takes to close most of the gap to the finger
-constexpr double kHoldTime = 0.001;     // closer than this to the finger the platter counts as held still
-constexpr double kFollowTime = 0.05;    // seconds the finger's speed is followed after its last move
-constexpr double kCrawlSpeed = 0.1;     // a moving finger slower than this holds the playhead
-constexpr double kSettleDrift = 0.002;  // seconds of drift the sound may be off when the finger stops
-constexpr double kStopTime = 0.1;       // seconds with no move after which a finger has stopped
-constexpr double kFitTime = 0.06;       // seconds of moves the finger's speed is fitted to
-constexpr int kFitMoves = 16;           // at most this many of them
-constexpr double kPlatterTime = 0.03;   // with the pitch lock off, the platter's speed eases to the follower's
-constexpr double kPlatterStop = 0.02;   // slower than this, the platter counts as stopped
-constexpr double kPlatterFade = 1.5;    // times the slowest speed a record is run at, below which it fades out
-constexpr int kMoveRing = 256;          // finger moves on their way from the UI to the callback
-constexpr int kUnits = 14;              // scheduler units in a profile build (bibby::Profile::kUnits)
-constexpr int kSlots = 20;              // stages in a profile build (bibby::ProfSlot)
+constexpr double kScrubTime = 0.04;    // seconds the playhead takes to close most of the gap to the finger
+constexpr double kHoldTime = 0.001;    // closer than this to the finger the platter counts as held still
+constexpr double kFollowTime = 0.05;   // seconds the finger's speed is followed after its last move
+constexpr double kCrawlSpeed = 0.1;    // a moving finger slower than this holds the playhead
+constexpr double kFollowAim = 0.5;     // pitch lock on: finger-move intervals a moving playhead aims behind the finger
+constexpr double kStopTime = 0.1;      // seconds with no move after which a finger has stopped
+constexpr double kFitTime = 0.06;      // seconds of moves the finger's speed is fitted to
+constexpr int kFitMoves = 16;          // at most this many of them
+constexpr double kPlatterTime = 0.03;  // with the pitch lock off, the platter's speed eases to the follower's
+constexpr double kPlatterStop = 0.02;  // slower than this, the platter counts as stopped
+constexpr double kPlatterFade = 1.5;   // times the slowest speed a record is run at, below which it fades out
+constexpr int kMoveRing = 256;         // finger moves on their way from the UI to the callback
+constexpr int kUnits = 14;             // scheduler units in a profile build (bibby::Profile::kUnits)
+constexpr int kSlots = 20;             // stages in a profile build (bibby::ProfSlot)
 
 // ---- engine variants ----
 
@@ -85,7 +85,6 @@ struct Api {
     decltype(&bibby_seek) seek = nullptr;
     decltype(&bibby_set_deck) setDeck = nullptr;
     decltype(&bibby_set_crisp) setCrisp = nullptr;
-    decltype(&bibby_set_limiter) setLimiter = nullptr;
     decltype(&bibby_get_stats) getStats = nullptr;
     decltype(&bibby_latency) latency = nullptr;
     decltype(&bibby_fft_size) fftSize = nullptr;
@@ -117,9 +116,8 @@ const Api *api(int index)
     bool ok = bind(lib, "bibby_create", a.create) && bind(lib, "bibby_destroy", a.destroy) &&
               bind(lib, "bibby_process", a.process) && bind(lib, "bibby_seek", a.seek) &&
               bind(lib, "bibby_set_deck", a.setDeck) && bind(lib, "bibby_set_crisp", a.setCrisp) &&
-              bind(lib, "bibby_set_limiter", a.setLimiter) && bind(lib, "bibby_get_stats", a.getStats) &&
-              bind(lib, "bibby_latency", a.latency) && bind(lib, "bibby_fft_size", a.fftSize) &&
-              bind(lib, "bibby_x_fft_ns", a.fftNs);
+              bind(lib, "bibby_get_stats", a.getStats) && bind(lib, "bibby_latency", a.latency) &&
+              bind(lib, "bibby_fft_size", a.fftSize) && bind(lib, "bibby_x_fft_ns", a.fftNs);
     if (!ok) {
         dlclose(lib);
         return nullptr;
@@ -193,7 +191,7 @@ struct Deck {
 
     // From the UI
     std::atomic<double> speed{1}, pitch{0}, formant{0}, crisp{0}, gain{0.7};
-    std::atomic<bool> pitchLock{true}, formantHold{false}, limiter{false}, playing{false};
+    std::atomic<bool> pitchLock{true}, formantHold{false}, playing{false};
     std::atomic<double> seekRequest{-1};  // input position, or -1
     // Finger moves with the time they happened (seconds, steady clock), the UI writing and the callback reading
     struct Move {
@@ -216,7 +214,6 @@ struct Deck {
     bool scrubSettled = true;
     double fitTimes[kFitMoves] = {}, fitTargets[kFitMoves] = {};
     int fitCount = 0, fitNext = 0;
-    bool limiterApplied = false;
 
     // For the UI
     std::atomic<double> positionOut{0}, peakOut{0};
@@ -239,7 +236,7 @@ struct Engine {
     std::atomic<double> busyUs{0}, worstUs{0}, audioUs{0}, cpuUs{0}, worstCpuUs{0}, worstResyncUs{0}, worstSeekUs{0};
     std::atomic<int64_t> callbacks{0}, late{0}, resyncs{0}, stalls{0};
     std::atomic<int64_t> resyncCallbacks{0}, seekCallbacks{0}, over25{0}, over50{0}, over100{0};
-    bool seeked = false;  // the callback seeked: a loop, a tap on the overview, the limiter, a cue
+    bool seeked = false;  // the callback seeked: a loop, a tap on the overview, a cue
     std::atomic<int64_t> cores[16]{};
     std::atomic<bool> hint{false};
     std::atomic<int> callbackTid{0};
@@ -333,13 +330,6 @@ void renderDeck(Engine &e, Deck &d, float *mix, int n)
 
     const double requested = d.seekRequest.exchange(-1);
     if (requested >= 0) seekDeck(e, d, requested);
-    const bool wantLimiter = d.limiter.load();
-    if (wantLimiter != d.limiterApplied) {
-        const bool first = !d.limiterApplied && !wantLimiter;
-        for (int k = 0; k < d.copies; k++) a.setLimiter(d.sources[k], wantLimiter ? 0.98 : 0);
-        d.limiterApplied = wantLimiter;
-        if (!first) seekDeck(e, d, d.position);  // the limiter switches on or off only at a seek
-    }
 
     // The finger has to move more than `slack` samples (about a pixel) before the target follows, so a wobble of
     // the hand cannot flip the direction.
@@ -367,23 +357,32 @@ void renderDeck(Engine &e, Deck &d, float *mix, int n)
         if (!following) d.scrubVelocity = 0;
         // A finger still for kStopTime has stopped, and the playhead goes to exactly where it is
         const bool stopped = !following && now - d.scrubStillSince >= kStopTime;
-        const double gap = clampPosition(d, stopped ? d.scrubPointer : d.scrubTarget) - d.position;
+        // With the pitch lock on the sound replays the playhead's path a latency late (Bibby's follow mode), so the
+        // playhead never passes the finger's last position, and aims a little behind a moving finger so that it
+        // rarely reaches it between moves and stops and goes
+        const double lag = pitchLock && following ? d.scrubVelocity * late * kFollowAim : 0;
+        const double gap = clampPosition(d, stopped ? d.scrubPointer : d.scrubTarget - lag) - d.position;
         const double time = std::max(kScrubTime, (double)n / e.outRate);
-        const double pulled =
-            std::min(std::max(d.scrubVelocity / inRate + gap / (inRate * time), -kMaxSpeed), kMaxSpeed);
+        double pulled = std::min(std::max(d.scrubVelocity / inRate + gap / (inRate * time), -kMaxSpeed), kMaxSpeed);
+        if (pitchLock) {
+            // No faster than lands exactly on the finger within this block
+            const double last = clampPosition(d, stopped ? d.scrubPointer : d.scrubTarget);
+            const double room = (last - d.position) / (inRate * n / e.outRate);
+            pulled = pulled > 0 ? std::min(pulled, std::max(room, 0.0)) : std::max(pulled, std::min(room, 0.0));
+        }
         // Past the finger in the way it moves, the playhead slows down to a hold rather than turn back
         const bool passed = !stopped && d.scrubWay != 0 && (pulled > 0 ? 1 : pulled < 0 ? -1 : 0) == -d.scrubWay;
-        bibby_stats stats{};
-        e.api->getStats(d.sources[0], &stats);
-        const bool off = std::fabs(gap) >= kHoldTime * inRate || std::fabs(stats.drift) >= kSettleDrift * inRate;
+        // Once the finger stops after moving, the playhead has to end up exactly there. With the pitch lock on it
+        // glides the rest of the way, to the last half sample, and the sound follows it there. A record restarts there
+        // if it stopped off the finger: one fade, where the record is silent anyway.
+        const bool near = std::fabs(gap) < (pitchLock && stopped ? 0.5 : kHoldTime * inRate);
         if (stopped && !d.scrubSettled) {
-            // Once the finger stops after moving, the stream restarts exactly there if what is heard is not there
-            if (off) seekDeck(e, d, d.scrubPointer);
+            if (!pitchLock && !near) seekDeck(e, d, d.scrubPointer);
             d.scrubTarget = d.scrubPointer;
             d.scrubSettled = true;
             d.fitCount = 0;
-            speed = 0;
-        } else if ((following ? std::fabs(pulled) < kCrawlSpeed : std::fabs(gap) < kHoldTime * inRate) || passed) {
+            speed = pitchLock && !near ? pulled : 0;
+        } else if ((following ? std::fabs(pulled) < kCrawlSpeed : near) || passed) {
             // Held still. With the pitch lock on, the engine freezes and keeps sounding the slice under the
             // playhead. With it off the deck is a record, and a held record is silent.
             speed = 0;
@@ -430,7 +429,12 @@ void renderDeck(Engine &e, Deck &d, float *mix, int n)
     if (peak > d.peakOut.load()) d.peakOut = peak;
 
     if (!scrubbing && d.playing.load()) {
-        const bool past = speed > 0 ? d.position >= length : speed < 0 && d.position <= 0;
+        // The end is where the sound reaches it: the playhead gets there a latency earlier with the pitch lock on
+        bibby_stats stats{};
+        stats.struct_size = (int)sizeof stats;
+        a.getStats(d.sources[0], &stats);
+        const double heard = d.position + stats.heard;
+        const bool past = speed > 0 ? heard >= length : speed < 0 && heard <= 0;
         if (past) seekDeck(e, d, speed > 0 ? 0 : length - 1);  // loops
     }
 }
@@ -604,7 +608,6 @@ std::string openEngine(Engine &e, int bursts, int variant, int copies)
             }
             d.copies = k + 1;
         }
-        d.limiterApplied = false;
         d.gate = 0;
         d.scrubbing = false;
         d.movesRead = d.movesWritten.load();
@@ -1037,7 +1040,7 @@ JNIEXPORT void JNICALL Java_app_bibby_bench_Native_close(JNIEnv *, jclass) { clo
 
 JNIEXPORT void JNICALL Java_app_bibby_bench_Native_set(JNIEnv *, jclass, jint deck, jdouble speed, jboolean pitchLock,
                                                        jdouble pitch, jboolean formantHold, jdouble formant,
-                                                       jdouble crisp, jboolean limiter, jdouble gainDb)
+                                                       jdouble crisp, jdouble gainDb)
 {
     Deck *d = deckAt(deck);
     if (!d) return;
@@ -1047,7 +1050,6 @@ JNIEXPORT void JNICALL Java_app_bibby_bench_Native_set(JNIEnv *, jclass, jint de
     d->formantHold = formantHold;
     d->formant = formant;
     d->crisp = crisp;
-    d->limiter = limiter;
     d->gain = std::pow(10.0, gainDb / 20.0);
 }
 

@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 cmake_minimum_required(VERSION 3.16)
-project(bibby VERSION 0.3.0 LANGUAGES CXX)
+project(bibby VERSION 0.4.0 LANGUAGES CXX)
 
 # One source tree for every target:
 #   desktop:  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -94,7 +94,7 @@ function(bibby_engine tgt)
   bibby_flags(${tgt})
 endfunction()
 
-set(BIBBY_SOURCES src/api.cpp src/engine.cpp src/frontend.cpp src/grains.cpp src/limiter.cpp src/lowband.cpp src/resampler.cpp)
+set(BIBBY_SOURCES src/api.cpp src/engine.cpp src/frontend.cpp src/grains.cpp src/lowband.cpp src/resampler.cpp)
 
 add_library(bibby STATIC ${BIBBY_SOURCES})
 bibby_engine(bibby)
@@ -105,13 +105,20 @@ if(MSVC)
 endif()
 
 if(BIBBY_BUILD_SHARED)
+  # Before 1.0 a minor version can change the API (0.4.0 removed bibby_set_limiter), so the soname carries it:
+  # libbibby.so.0.4. From 1.0 on, the major version alone. Android has no versioned sonames.
+  if(PROJECT_VERSION_MAJOR EQUAL 0)
+    set(BIBBY_SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+  else()
+    set(BIBBY_SOVERSION ${PROJECT_VERSION_MAJOR})
+  endif()
   add_library(bibby_shared SHARED ${BIBBY_SOURCES})
   bibby_engine(bibby_shared)
   target_compile_definitions(bibby_shared PRIVATE BIBBY_BUILD_DLL)
   # Only the C API in bibby.h is exported (BIBBY_API)
   set_target_properties(bibby_shared PROPERTIES OUTPUT_NAME bibby
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
-    VERSION ${PROJECT_VERSION} SOVERSION 0)
+    VERSION ${PROJECT_VERSION} SOVERSION ${BIBBY_SOVERSION})
   # A statically linked C++ runtime (the NDK's default) would otherwise export its own symbols. Another
   # library in the same app that carries its own copy of them could then end up calling these.
   target_link_options(bibby_shared PRIVATE
@@ -122,7 +129,8 @@ if(BIBBY_TOOLS AND NOT IOS AND NOT EMSCRIPTEN)
   add_executable(bibby_run cli/bibby_run.cpp)
   target_link_libraries(bibby_run PRIVATE bibby)
   add_executable(bibby_tests tests/tests.cpp)
-  target_link_libraries(bibby_tests PRIVATE bibby)
+  find_package(Threads REQUIRED)  # the tests run on several threads
+  target_link_libraries(bibby_tests PRIVATE bibby Threads::Threads)
   target_include_directories(bibby_tests PRIVATE src)
   add_executable(bibby_bench bench/bench.cpp)
   target_link_libraries(bibby_bench PRIVATE bibby)
@@ -136,7 +144,7 @@ endif()
 if(EMSCRIPTEN)
   # Fixed wasm heap, in bytes. One stereo source at 44.1 kHz takes 2.9 MB (bibby_memory_size), at 96 kHz 5.6 MB.
   set(BIBBY_WASM_MEMORY 33554432 CACHE STRING "Fixed heap size of the wasm modules, in bytes")
-  set(BIBBY_WASM_API _bibby_create,_bibby_create_frame,_bibby_destroy,_bibby_memory_size,_bibby_set_ratios,_bibby_set_deck,_bibby_set_crisp,_bibby_set_limiter,_bibby_process,_bibby_get_position,_bibby_seek,_bibby_seek_cut,_bibby_latency,_bibby_fft_size,_bibby_get_stats)
+  set(BIBBY_WASM_API _bibby_create,_bibby_create_frame,_bibby_destroy,_bibby_memory_size,_bibby_set_ratios,_bibby_set_deck,_bibby_set_crisp,_bibby_set_follow,_bibby_process,_bibby_get_position,_bibby_seek,_bibby_seek_cut,_bibby_latency,_bibby_fft_size,_bibby_get_stats)
 
   # The engine with its C API and nothing else. The host supplies a fill function pointer from inside the module, so
   # the input has to live in the wasm heap: fine for short clips, not for a song. For an AudioWorklet that plays
@@ -178,6 +186,10 @@ if(BIBBY_INSTALL)
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/bibby)
   file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/bibbyConfig.cmake
     "include(\"\${CMAKE_CURRENT_LIST_DIR}/bibbyTargets.cmake\")\n")
-  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/bibbyConfig.cmake
+  # find_package(bibby 0.4) takes any 0.4.x: before 1.0 a minor version can change the API
+  include(CMakePackageConfigHelpers)
+  write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/bibbyConfigVersion.cmake
+    COMPATIBILITY SameMinorVersion)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/bibbyConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/bibbyConfigVersion.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/bibby)
 endif()

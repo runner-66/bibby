@@ -21,8 +21,7 @@ the grain path for the highs by an amount from 0 to 1. It is off by default.
 
 A stretch can push a loud master past full scale, by 3 to 6 dB on a master with no headroom. Bibby
 does not limit by default and can return samples above 1.0, so turn the deck down or limit on the
-mixer's master bus. An optional lookahead limiter is there for hosts with no mixer, and it can soften
-drum hits. See `bibby_set_limiter` in [docs/integration.md](docs/integration.md).
+mixer's master bus. See [docs/integration.md](docs/integration.md).
 
 Two parts go further than a plain vocoder. Below about 1 kHz a second vocoder with twice the time per frame
 stretches the lows, so 808s keep their overtones steady. Kicks found in that band play as recorded
@@ -162,9 +161,9 @@ position `pos`, reading backwards when `frames < 0`. A `time_ratio` of exactly 0
 
 | command | what it does |
 |---|---|
-| `build/bibby_tests` | unit tests (FFT, level, timing, channels, pitch, rates, kick shape, freeze, reverse, deck controls, turns and record-style speed changes, frame size, no allocation, block-size independence, bad input, seeks and resyncs, memory, formant hold) |
+| `build/bibby_tests` | unit tests (FFT, level, timing, channels, pitch, rates, kick shape, freeze, reverse, deck controls, turns and record-style speed changes, frame size, no allocation, block-size independence, bad input, seeks and resyncs, follow mode, memory, formant hold), 4 at a time (`-j N` for another number) |
 | `build/bibby_bench` | CPU use and worst block time. `build/bibby_bench spikes`: worst block while the controls move |
-| `build/bibby_run in.wav out.wav --stretch S --pitch ST` | render a file. Run it without arguments for the options (`--limit C` sets the output ceiling and turns the limiter on, the default 0 is off) |
+| `build/bibby_run in.wav out.wav --stretch S --pitch ST` | render a file. Run it without arguments for the options |
 | `./run_tests.sh` | the test corpus through Bibby, plain and with formant hold and crisp highs, measured |
 | `tools/lint.sh` | the linters, as CI runs them: clang-format and clang-tidy, ruff, and for `web/` also ESLint, Stylelint and html-validate. Run `npm ci --prefix web` once first. `tools/lint.sh --fix` reformats C++ and Python in place. CI pins the versions in `tools/lint-requirements.txt` and `web/package-lock.json` |
 | `python3 -I tools/click_metrics.py` | single-click transient table |

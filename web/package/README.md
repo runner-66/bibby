@@ -30,12 +30,12 @@ node.play();
 
 // Scrubbing: follow the pointer, in frames of the track. Let go with null.
 node.set({ scrubHold: 0.12 }); // or let a pointer that stops sending moves let go after 120 ms
-node.set({ scrubTime: 0.02, scrubRestart: 0.015 }); // follow the pointer closely, see "Scrub latency" below
+node.set({ fftSize: 2048 }); // trail the pointer by half as much, a little rougher; see "Scrub latency" below
 node.scrub(seconds * audio.sampleRate, 250);
 node.scrub(null);
 
 node.addEventListener("state", ({ detail }) => {
-  // detail.position (track frames) reaches the output at detail.time (context time)
+  // detail.position (track frames) reaches the output at detail.time (context time), and the sound is at detail.heard
 });
 ```
 
@@ -51,15 +51,14 @@ node.addEventListener("state", ({ detail }) => {
   played, so a scratch turns without restarting the stream.
 - **Held scrub with `pitchLock` on:** it keeps sounding the slice under the playhead.
 - **Scrub latency:** the playhead follows the pointer's speed, fitted to the pointer's moves (pass `at`, the pointer
-  event's `timeStamp`, to `scrub`), and closes the rest of the gap in about `scrubTime`. It never runs ahead of the
-  pointer, so it does not overshoot one that stops. With `pitchLock` on, the engine has about half a frame of audio
-  queued (`bibby_latency`, 46 ms at 44.1 kHz), made at the speed it had, so a change of scrub speed is heard that late.
-  `scrubFrame: 2` or `4` scrubs with an engine of half or a quarter of the frame, heard in about 23 or 12 ms, which
-  sounds rougher. `scrubRestart` restarts the stream at the new speed when a drag starts from rest, once waiting for
-  the queued audio would leave the sound more than this many seconds behind. Measured with pointer messages at 60 Hz,
-  a steady drag is heard 47 ms behind the pointer with the defaults and 37 ms with
-  `{ scrubTime: 0.02, scrubRestart: 0.015 }`, which starts it within 17 ms.
-- **Drift:** each state report has `drift`, how far the sound runs from `position` in frames, and `speed`, the speed
-  of the last block. The sound heard is at about `position + drift`.
+  event's `timeStamp`, to `scrub`), and closes the rest of the gap in about `scrubTime`. With `pitchLock` on, it
+  never passes the pointer, and the sound replays the playhead's path `latency` late (51 ms at 44.1 kHz with the
+  default 4096 frame): it trails a moving playhead, stops exactly where the playhead stopped, and turns where it turned,
+  in the stream, with no restart or crossfade. A change of tempo is heard that late too, and then at once. `fftSize`
+  2048, 1024 or 512 brings the latency to about 26, 14 or 8 ms and sounds rougher. Measured with pointer messages at
+  60 Hz, a steady drag is heard about 68 ms behind the pointer at the default frame.
+- **Where the sound is:** each state report has `heard`, the track frame of the sound at `time`, measured from the
+  frames the output is made of, next to `position`, the playhead. While the playhead moves with `pitchLock` on, the two
+  are `latency` apart; at rest they are the same frame.
 
 MIT licensed. See `LICENSE.txt`.

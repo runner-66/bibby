@@ -37,7 +37,11 @@ set(BIBBY_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../../..)
 # kVariants in bench_jni.cpp.
 function(bibby_variant_from name root)
   set(sources ${root}/src/api.cpp ${root}/src/engine.cpp ${root}/src/frontend.cpp ${root}/src/grains.cpp
-              ${root}/src/limiter.cpp ${root}/src/lowband.cpp ${root}/src/resampler.cpp)
+              ${root}/src/lowband.cpp ${root}/src/resampler.cpp)
+  # Versions before the limiter was removed (0.3.0 and older) still have it
+  if(EXISTS ${root}/src/limiter.cpp)
+    list(APPEND sources ${root}/src/limiter.cpp)
+  endif()
   add_library(bibby_${name} SHARED ${sources} variant_extras.cpp)
   target_include_directories(bibby_${name} PRIVATE ${root}/include ${root}/src)
   target_compile_options(bibby_${name} PRIVATE -fno-rtti -fno-math-errno -fno-trapping-math -Wall -Wextra)

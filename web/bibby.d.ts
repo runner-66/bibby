@@ -15,8 +15,6 @@ export interface BibbySettings {
   formant: number;
   /** Grain path for the highs, 0 to 1. 0 */
   crisp: number;
-  /** Lookahead limiter at 0.98. Switches at a seek. false */
-  limiter: boolean;
   /** Output gain, linear. 1 */
   gain: number;
   /** Jump back to the start at the end instead of stopping. false */
@@ -26,17 +24,12 @@ export interface BibbySettings {
   /** Seconds the playhead takes to close most of the gap to a scrub's pointer. 0.04 */
   scrubTime: number;
   /**
-   * Scrub on an engine with a frame this many times smaller: 1, 2 or 4. With pitch lock, a change of scrub speed is
-   * heard after half a frame (about 46 ms at 1), so a smaller frame follows the pointer more closely and sounds
-   * rougher. Experimental: the engine is made as if the track's rate were this many times lower. 1
+   * The engine's FFT frame: 0 for the default (4096 at 44.1 or 48 kHz), or a power of two from 512 up to the default;
+   * a larger one gets the default. With pitch lock the sound trails the playhead by about half a frame (`latency`),
+   * so a smaller frame is heard sooner and sounds rougher, low voices and bass most. A change remakes the engine,
+   * heard as a cut. 0
    */
-  scrubFrame: 1 | 2 | 4;
-  /**
-   * With pitch lock, seconds of track the heard sound may fall behind when a scrub starts moving from rest, before the
-   * stream restarts at the new speed instead of catching up. A restart is a short fade and costs a few ms of the audio
-   * thread. 0: never restart. 0
-   */
-  scrubRestart: number;
+  fftSize: number;
   /** Seconds between state reports. 1/60 */
   reportInterval: number;
 }
@@ -46,10 +39,11 @@ export interface BibbyState {
   /** Track frame of the output at `time` */
   position: number;
   /**
-   * Frames the sound runs from `position` along the track: what is heard at `time` is about position + drift. After a
-   * change of speed with pitch lock, the vocoder takes a while to catch up with the position. 0 after a seek.
+   * Track frame of the sound at `time`, measured from the frames the output is made of. With the pitch lock on the sound
+   * replays the playhead's path `latency` frames of output late: it trails a moving playhead, stops where the playhead
+   * stopped and turns where it turned, and never runs past it. With the lock off it is at `position`.
    */
-  drift: number;
+  heard: number;
   /** Speed of the block that reached the output at `time`: signed, 0 while held. With `time`, carries the heard
    * position on between reports. */
   speed: number;
@@ -59,8 +53,13 @@ export interface BibbyState {
   scrubbing: boolean;
   /** Peak output level since the last report */
   peak: number;
+  /** Output frames the sound trails the playhead by, with the pitch lock on */
   latency: number;
+  /** FFT frame of the engine in use */
+  fftSize: number;
   resyncs: number;
+  /** Times the stream turned round in place with the pitch lock on, since the engine was made */
+  turns: number;
   stalls: number;
   /** Messages the processor had handled when it made this report; compare with BibbyNode.sent */
   handled: number;

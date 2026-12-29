@@ -85,7 +85,7 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
     /** What the UI keeps for each deck. */
     private static final class DeckUi {
         double speed = 1, pitch, formant, crisp, gain = -3, bpm, downbeat;
-        boolean lock = true, hold, limiter;
+        boolean lock = true, hold;
         // With the pitch lock off the pitch is coupled to the speed like a record's: it moves with the speed from
         // where both were when the lock went off (or the pitch was last set), and when the lock goes back on it stays
         // where it went. `pitch` is the pitch heard, which the slider shows.
@@ -105,7 +105,7 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
     private WaveView zoom, overview;
     private SeekBar speed, pitch, formant, crisp, gain;
     private TextView speedLabel, pitchLabel;
-    private CheckBox pitchLock, formantHold, limiter, hint;
+    private CheckBox pitchLock, formantHold, hint;
     private EditText trackBpm, targetBpmField;
     private Spinner deckPick, variant, copies, buffer;
     private Spinner scenario, layout, cores, seconds, minutes;
@@ -190,7 +190,6 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
         gain = slider(column, "Gain", -24, 0, 0.5, -3);
         pitchLock = check(column, "Pitch lock (speed changes tempo only)", true);
         formantHold = check(column, "Formant hold", false);
-        limiter = check(column, "Limiter", false);
         hint = check(column, "Performance hint", true);
 
         String[] variantLabels = new String[variantNames.length];
@@ -363,7 +362,6 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
         setValue(gain, d.gain);
         pitchLock.setChecked(d.lock);
         formantHold.setChecked(d.hold);
-        limiter.setChecked(d.limiter);
         trackBpm.setText(d.bpm > 0 ? fmt("%.2f", d.bpm) : "");
         updatingUi = false;
         pushAll();
@@ -381,7 +379,6 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
         if (d.lock != pitchLock.isChecked()) couple(d);
         d.lock = pitchLock.isChecked();
         d.hold = formantHold.isChecked();
-        d.limiter = limiter.isChecked();
         formant.setEnabled(d.hold);
         boolean byTempo = d.bpm > 0 && targetBpm > 0;
         speed.setEnabled(!byTempo);
@@ -393,7 +390,7 @@ public class MainActivity extends Activity implements Choreographer.FrameCallbac
             // the speed itself there, so it is sent without that part.
             if (!x.lock) x.pitch = x.coupledPitch + 12 * (octaves(s) - octaves(x.coupledSpeed));
             Native.set(i, s, x.lock, x.lock ? x.pitch : x.pitch - 12 * octaves(s), x.hold, x.formant, x.crisp,
-                    x.limiter, x.gain);
+                    x.gain);
         }
         if (!d.lock) {
             updatingUi = true;

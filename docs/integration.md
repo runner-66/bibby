@@ -53,7 +53,6 @@ memory. A negative `frames` means read backwards.
 | `formant_hold` | 1: the spectral envelope stays with the source. 0: it follows the pitch |
 | `formant_shift_semitones` | formant knob, used only while `formant_hold` is 1 |
 | `bibby_set_crisp` | 0 to 1, sharper highs from grains. A slider fits better than a button |
-| `bibby_set_limiter` | output ceiling, linear. 0 (off) by default. See below |
 
 Formant hold is meant for vocal stems. Sparse tonal material pitched an octave or more under it
 comes out a few dB quieter (3 to 9 dB for a lone tone an octave up), so don't switch it on for
@@ -69,23 +68,8 @@ and that clipping is audible as distortion. Turn each deck down (3 to 6 dB cover
 material), or limit on the master bus after the decks are mixed. The mixer is the right place for
 this, since it knows how loud the sum is.
 
-`bibby_set_limiter(s, ceiling)` switches on an optional limiter for hosts that send bibby's output
-straight to a device with no mixer in between. It can affect the output quality. Its gain
-moves over 20 ms, so a loud drum hit gets its peak cut more than its body, and on a hot master that
-softens snares and lowers the level by 2 dB or more. On a loud rock master a snare's
-peak to body ratio fell by about 0.3 to 0.5 dB, and by 4 dB or more for the loudest hits, and the
-snares were audibly buried when compared with the unlimited output. Use it only when nothing
-downstream can take the overshoot. The limiter's 20 ms lookahead brings
-peaks down to the ceiling and leaves everything under it alone. Where the input was hard clipped
-its clipping is kept (see below for what counts), so a track that was
-clipped on purpose does not pump. Those regions pass through a soft knee that starts 1 dB under
-the clip level and never goes above it, which takes the plateau down by about 0.2 dB. With no
-stretch and no pitch change, input within the ceiling comes out unchanged, clipped or not. Clipping
-means runs of three or more equal samples at 0.9 or above, with a second run at the same level
-within 100 ms. One such run alone does not count, since music has them by chance. A synthetic
-square wave that stays at one level above 0.9 is treated like a clipped one. To turn it on or off, call
-`bibby_set_limiter` before the first `bibby_seek`. Pitch shift and varispeed can still
-overshoot the ceiling by a fraction of a dB, from the resampler.
+Bibby has no limiter of its own: one in the engine cannot know how loud the mix will be, and a
+20 ms lookahead limiter tried here buried and smeared snares on loud masters.
 
 ## How soon a change is heard
 
@@ -95,7 +79,7 @@ Bibby's own delay at 44.1 kHz, on top of the device's output buffer:
 |---|---|
 | platter reverse or stop | under 1 ms |
 | pitch knob, or speed with pitch lock off | about 4 ms |
-| speed with pitch lock on | about 45 ms |
+| speed with pitch lock on | about 51 ms (the latency, `bibby_latency`), then at once |
 | formant knob or formant hold | 80 to 105 ms |
 
 The formant delay comes from the stage sitting ahead of the vocoder. It is short enough for a knob but not for a rhythmic on/off effect.
@@ -113,7 +97,13 @@ The formant delay comes from the stage sitting ahead of the vocoder. It is short
 - **Speed is pitch with the lock off.** A platter's speed is heard as its pitch, so give it some
   weight: a speed that steps with every pointer or jog message buzzes. The worklet eases it over
   30 ms.
-- **Position.** `bibby_get_position` is where the output should be. For a few seconds after a
-  large tempo jump the audio trails or leads it by a few milliseconds.
+- **Position.** With the pitch lock on, the output follows the position's path a latency late
+  (follow mode, the default): it trails a moving position by `bibby_latency`, stops exactly where
+  the position stopped and turns where it turned, and never runs past it. A seek is heard at once
+  from where it went, and a moving position jumps that latency's worth of movement ahead of it.
+  `bibby_stats.heard` says where the output is against the position. Draw a playhead from the
+  position and, if you want one, a marker for the sound from `position + heard`. Judge the end of a
+  track by the sound: the position gets there a latency earlier. `bibby_set_follow(s, 0)` aims the
+  output at the position instead, with the overshoot that brings on stops.
 - **Resyncs.** If the position error ever exceeds `drift_tol`, Bibby restarts at the right spot.
   Pass a non-zero `xfade` (512 is reasonable) so such restarts and your own seeks fade.
