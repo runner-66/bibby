@@ -73,10 +73,8 @@ Each [release](../../releases) has prebuilt binaries. Every archive holds `bibby
 | file | contents |
 |---|---|
 | `bibby-<version>-linux-x86_64.tar.gz`, `-linux-arm64` | `bibby_run`, `libbibby.a`, `libbibby.so`, a CMake package. Needs glibc 2.34 or newer, nothing else |
-| `bibby-<version>-macos-universal.tar.gz` | the same for arm64 and x86_64 Macs, macOS 11 and up |
 | `bibby-<version>-windows-x64.zip`, `-windows-arm64` | `bibby_run.exe` (no Visual C++ runtime needed), `bibby_static.lib`, `bibby.dll` with its import library `bibby.lib` |
 | `bibby-<version>-android.zip` | `libbibby.so`, `libbibby.a` and `bibby_run` (for `adb shell`) per ABI, API 26 and up |
-| `bibby-<version>-ios.zip` | `Bibby.xcframework`: the static library for devices and the simulator, iOS 13 and up |
 | `bibby-<version>-wasm.zip` | `bibby_worklet.wasm` with `bibby-processor.js` and `bibby.js`, for an AudioWorklet; `bibby_wasm.wasm`, the bare C API |
 | `bibby-<version>.tgz` | the npm package (`npm install <url of this file>`) |
 | `bibby-bench-<version>.apk` | the Android app below |

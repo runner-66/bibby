@@ -53,7 +53,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag $pre \
             --title "Bibby $version" "${notes[@]}"
 
-  # bibby_run, the static and shared libraries, bibby.h and the CMake package, for Linux and macOS
+  # bibby_run, the static and shared libraries, bibby.h and the CMake package, for Linux
   unix:
     needs: create
     permissions:
@@ -64,22 +64,16 @@ jobs:
           # 22.04, so the binaries run on distributions with a glibc as old as 2.35
           - { os: ubuntu-22.04, name: linux-x86_64 }
           - { os: ubuntu-22.04-arm, name: linux-arm64 }
-          - { os: macos-latest, name: macos-universal }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6.0.3
       - name: Build
         run: |
           # lib/ on every system (Fedora-like ones would pick lib64/), so the archives have one layout
-          flags=(-DCMAKE_BUILD_TYPE=Release -DBIBBY_BUILD_SHARED=ON -DCMAKE_INSTALL_LIBDIR=lib)
-          if [ "$RUNNER_OS" = macOS ]; then
-            flags+=("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0)
-          else
-            # No dependency on the libstdc++ of the system the binaries end up on
-            flags+=("-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
-                    "-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc")
-          fi
-          cmake -B build "${flags[@]}"
+          # No dependency on the libstdc++ of the system the binaries end up on
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBIBBY_BUILD_SHARED=ON -DCMAKE_INSTALL_LIBDIR=lib \
+                "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc" \
+                "-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
           cmake --build build --parallel
       - run: build/bibby_tests
       - name: Package
@@ -203,37 +197,6 @@ jobs:
           cp android/app/build/outputs/apk/release/app-release.apk "$apk"
           gh release upload "$GITHUB_REF_NAME" "$apk" --repo "$GITHUB_REPOSITORY" --clobber
 
-  # libbibby.a for devices and the simulator (arm64 and x86_64) as one XCFramework
-  ios:
-    needs: create
-    permissions:
-      contents: write
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v6.0.3
-      - name: Build
-        run: |
-          cmake -B build-device -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS \
-                -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
-          cmake --build build-device --parallel --target bibby
-          cmake -B build-sim -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator \
-                "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
-          cmake --build build-sim --parallel --target bibby
-      - name: Package
-        run: |
-          dir="bibby-${GITHUB_REF_NAME#v}-ios"
-          mkdir -p "$dir" headers
-          cp include/bibby.h headers/
-          xcodebuild -create-xcframework -library build-device/libbibby.a -headers headers \
-                     -library build-sim/libbibby.a -headers headers -output "$dir/Bibby.xcframework"
-          cp LICENSE.txt README.md "$dir/"
-          zip -qry "$dir.zip" "$dir"
-          echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
-      - name: Upload
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
-
   # The wasm modules: bibby_worklet.wasm (engine + web host, for an AudioWorklet playing tracks from JavaScript memory)
   # and bibby_wasm.wasm (the bare C API). Also the npm package as a tarball, for installing from the release.
   wasm:
@@ -277,7 +240,7 @@ jobs:
   # GitHub identity (id-token: write) in place of a token, and adds provenance on its own. A tag with a suffix
   # stages under the "next" dist-tag.
   npm:
-    needs: [unix, windows, android, android-app, ios, wasm]
+    needs: [unix, windows, android, android-app, wasm]
     permissions:
       contents: write # the release is still a draft, which only a token that can write sees
       id-token: write
@@ -300,7 +263,7 @@ jobs:
           echo "::notice::bibby ${GITHUB_REF_NAME#v} is staged on npm: approve it on npmjs.com to publish it"
 
   publish:
-    needs: [unix, windows, android, android-app, ios, wasm, npm]
+    needs: [unix, windows, android, android-app, wasm, npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write

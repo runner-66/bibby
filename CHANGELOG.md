@@ -47,7 +47,9 @@ Scrubbing that stops and turns exactly where the position did, as the default. N
   suffix (v0.5.0-rc1) stages that version under `next`; it used to take the plain version from `CMakeLists.txt`.
 - **The shared library's soname carries the minor version** (`libbibby.so.0.4`), since 0.4.0 changes the API, and the
   CMake package has a version file, so `find_package(bibby 0.4)` works and rejects other minor versions.
-- CI also builds for macOS (universal, with the tests), iOS and Windows on ARM64, as releases do.
+- CI also builds for Windows on ARM64, as releases do.
+- **Releases no longer have macOS and iOS builds**, and CI no longer builds for them: nobody uses them yet, and the
+  macOS runners kept stalling releases. The CMake build for them is unchanged, see the README.
 
 ## 0.3.0
 
