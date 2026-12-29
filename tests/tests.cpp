@@ -1406,46 +1406,59 @@ static void testFollowSwitch()
     const Case cases[] = {{1, 1, false},   {1, 0, false},   {0.5, 1, false}, {0.5, 0, false},
                           {2, 1, false},   {2, 0, false},   {-1, 1, false},  {-1, 0, false},
                           {1.25, 1, true}, {1.25, 0, true}, {0.8, 1, true},  {0.8, 0, true}};
+    // How long the heard steps take to settle after a pitch-lock switch depends on where the engine's share of the
+    // work falls in the block (Source::init's creditStart), which moves on with every engine made, so it is measured
+    // on several engines in a row: one engine would check whichever share the tests before it left
     for (const Case &c : cases) {
-        bibby_source *s = bibby_create(fillCb, &in, 1, 44100, 44100, 0.1f, 0, 0);
-        bibby_seek(s, 44100 * 10);
-        float buf[256], *p = buf;
-        const int at = 120;
-        double last = 0, worst = 0, worstLate = 0;
-        for (int b = 0; b < 240; b++) {
-            const int on = b < at ? c.from : 1 - c.from;
-            if (c.byLock) {
-                bibby_set_deck(s, c.v, on, 0, 0, 0);
-            } else {
-                bibby_set_follow(s, on);
-                bibby_set_deck(s, c.v, 1, 0, 0, 0);
+        double worst = 0, settled = 0, offWorst = 0, want = 0;
+        long long resyncs = 0;
+        for (int run = 0; run < (c.byLock ? 8 : 1); run++) {
+            bibby_source *s = bibby_create(fillCb, &in, 1, 44100, 44100, 0.1f, 0, 0);
+            bibby_seek(s, 44100 * 10);
+            float buf[256], *p = buf;
+            const int at = 120;
+            double last = 0;
+            int lastOff = at;
+            for (int b = 0; b < 240; b++) {
+                const int on = b < at ? c.from : 1 - c.from;
+                if (c.byLock) {
+                    bibby_set_deck(s, c.v, on, 0, 0, 0);
+                } else {
+                    bibby_set_follow(s, on);
+                    bibby_set_deck(s, c.v, 1, 0, 0, 0);
+                }
+                bibby_process(s, &p, 256);
+                const double h = heardPos(s);
+                const double step = std::fabs(h - last - c.v * 256);
+                if (b >= at - 20) worst = std::max(worst, step);
+                if (b >= at && step > 2) lastOff = b + 1;
+                last = h;
             }
-            bibby_process(s, &p, 256);
-            const double h = heardPos(s);
-            const double step = std::fabs(h - last - c.v * 256);
-            if (b >= at - 20) worst = std::max(worst, step);
-            if (b >= at + 20) worstLate = std::max(worstLate, step);
-            last = h;
+            bibby_stats st;
+            st.struct_size = (int)sizeof st;
+            bibby_get_stats(s, &st);
+            resyncs += st.resyncs;
+            want = c.from ? 0.0 : -c.v * bibby_latency(s);
+            const double off = heardPos(s) - bibby_get_position(s) - want;
+            if (std::fabs(off) > std::fabs(offWorst)) offWorst = off;
+            settled = std::max(settled, (lastOff - at) * 256 / 44.1);
+            bibby_destroy(s);
         }
-        bibby_stats st;
-        st.struct_size = (int)sizeof st;
-        bibby_get_stats(s, &st);
-        const double off = heardPos(s) - bibby_get_position(s);
-        const double want = c.from ? 0.0 : -c.v * bibby_latency(s);
-        say("  follow switch %s at %gx, %s: heard steps off by up to %.2f samples, heard - position %.1f (want %.1f)\n",
-            c.from ? "off" : "on", c.v, c.byLock ? "by the pitch lock" : "by set_follow", worst, off, want);
+        say("  follow switch %s at %gx, %s: heard steps off by up to %.2f samples, within 2 after %.0f ms, heard - "
+            "position %.1f (want %.1f)\n",
+            c.from ? "off" : "on", c.v, c.byLock ? "by the pitch lock" : "by set_follow", worst, settled,
+            want + offWorst, want);
         // The pitch lock moves the pitch too, and the output already made plays at the new pitch, so it moves that much
         // faster or slower until it has played out (about 50 ms), as it does on any change of the lock
         const double allowed = c.byLock ? 0.35 * std::fabs(c.v) * 256 : 1.0;
         CHECK(worst <= allowed, "follow switch %s at %gx: the sound jumped or stalled by %g samples",
               c.from ? "off" : "on", c.v, worst);
-        CHECK(worstLate <= 2, "follow switch %s at %gx: still off by %g samples a block 120 ms on",
-              c.from ? "off" : "on", c.v, worstLate);
-        CHECK(st.resyncs == 0, "follow switch %s at %gx: %lld resyncs", c.from ? "off" : "on", c.v,
-              (long long)st.resyncs);
-        CHECK(std::fabs(off - want) <= 1.5, "follow switch %s at %gx: heard %g from the position, want %g",
-              c.from ? "off" : "on", c.v, off, want);
-        bibby_destroy(s);
+        // Settled as a tempo step must be, see testFollow
+        CHECK(settled <= 150, "follow switch %s at %gx: heard steps still off by more than 2 samples %.0f ms on",
+              c.from ? "off" : "on", c.v, settled);
+        CHECK(resyncs == 0, "follow switch %s at %gx: %lld resyncs", c.from ? "off" : "on", c.v, resyncs);
+        CHECK(std::fabs(offWorst) <= 1.5, "follow switch %s at %gx: heard %g from the position, want %g",
+              c.from ? "off" : "on", c.v, want + offWorst, want);
     }
     // Turned off 10 ms after a stop, while the sound is still on its way there: it gets there, and no further
     {

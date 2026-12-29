@@ -141,6 +141,24 @@ test("pause goes silent", () => {
   assert.ok(render(processor, 0.5).every((v) => v === 0));
 });
 
+// The fade after a pause still renders: a seek made at once would play on from there and, with the pitch lock on, start
+// a latency ahead, so the position would rest past where it was sent
+test("a seek just after a pause rests where it was sent, and play goes on from there", () => {
+  const { processor, send } = start();
+  send({ type: "play" });
+  render(processor, 0.5);
+  send({ type: "pause" });
+  send({ type: "seek", position: 6 * RATE });
+  render(processor, 0.002);
+  assert.equal(heardAt(processor), 6 * RATE);
+  render(processor, 0.5);
+  assert.equal(processor.position, 6 * RATE);
+  assert.equal(heardAt(processor), 6 * RATE);
+  send({ type: "play" });
+  render(processor, 0.5);
+  near(heardAt(processor) / RATE, 6.5, 0.01);
+});
+
 test("scrubbing lands on the target", () => {
   const { processor, send } = start();
   send({ type: "scrub", position: 3 * RATE });

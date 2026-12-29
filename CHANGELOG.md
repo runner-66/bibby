@@ -33,6 +33,8 @@ Scrubbing that stops and turns exactly where the position did, as the default. N
 - **Reports carry `heard`** in place of `drift`: the track frame of the sound, not an offset. Also `turns` and
   `fftSize`.
 - **A track ends, or loops, when the sound reaches its end**, not when the playhead does a latency earlier.
+- **A seek during the fade after a pause rests where it was sent.** It used to be made at once, the fade played on from
+  there, and with the pitch lock on the position came to rest a few milliseconds past the seek point.
 
 ### Tests
 

@@ -126,6 +126,10 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.scrubStillSince = 0; // context time the pointer was last somewhere else
     this.scrubSettled = true; // the playhead was sent to where the pointer stopped
     this.gate = 0;
+    // A seek sent while paused and still fading out, made once the fade ends. Made at once, the fade would play on
+    // from there, and with the pitch lock on a moving stream starts a latency ahead (Bibby's follow mode), so the
+    // position would come to rest past where it was sent.
+    this.parked = null;
     this.peak = 0;
     this.sinceReport = 0;
     this.settings = {
@@ -210,6 +214,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
         if (this.track && this.settings.fftSize !== this.sourceFft) this.remake();
         break;
       case "play":
+        this.unpark();
         if (this.atEnd()) this.seek(this.settings.speed < 0 ? this.length - 1 : 0);
         this.playing = true;
         break;
@@ -220,6 +225,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
         this.seek(message.position);
         break;
       case "scrub":
+        if (message.position !== null) this.unpark();
         this.scrub(message.position, message.slack ?? 0, message.time);
         break;
     }
@@ -229,6 +235,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
   // one before reuses its source, and a stereo track at the context's rate takes over the warm-up source. The
   // stream cuts to the new track with no crossfade from the old one.
   load({ id, channels, rate = sampleRate, position = 0 }) {
+    this.parked = null;
     const fail = (text) => this.port.postMessage({ type: "error", id, message: text });
     if (!Array.isArray(channels) || channels.length < 1 || channels.length > this.maxChannels) {
       this.endWarmUp(false);
@@ -290,6 +297,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     this.playing = false;
     this.scrubTarget = null;
     this.gate = 0;
+    this.parked = null;
   }
 
   // Remakes the source for settings.fftSize and carries on where the sound is. Takes 15 to 25 ms of this thread, like
@@ -298,6 +306,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     const made = this.create(this.track.length, this.rate, this.settings.fftSize);
     if (!made) return;
     const heard = this.heard();
+    this.parked = null;
     this.wasm.bibby_destroy(this.source);
     this.source = made;
     this.sourceFft = this.settings.fftSize;
@@ -307,6 +316,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
 
   // Track frame of the sound, measured from the frames the output is made of (bibby_stats.heard)
   heard() {
+    if (this.parked !== null) return this.parked;
     return this.position + this.wasm.web_stat(this.source, 4);
   }
 
@@ -377,8 +387,22 @@ class BibbyProcessor extends AudioWorkletProcessor {
 
   seek(position) {
     if (!this.source) return;
+    if (!this.playing && this.scrubTarget === null && this.gate > 0) {
+      this.parked = this.clamp(position);
+      return;
+    }
+    this.parked = null;
     this.position = this.clamp(position);
     this.wasm.bibby_seek(this.source, this.position);
+  }
+
+  // Makes a parked seek (see `parked`)
+  unpark() {
+    if (this.parked === null) return;
+    const position = this.parked;
+    this.parked = null;
+    this.position = position;
+    this.wasm.bibby_seek(this.source, position);
   }
 
   atEnd() {
@@ -413,6 +437,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     const scrubbing = this.scrubTarget !== null;
     const running = this.source && (this.playing || scrubbing);
     if (running || (this.source && this.gate > 0)) this.render(output, running, scrubbing);
+    if (this.gate === 0) this.unpark();
     this.report(scrubbing);
     return true;
   }
@@ -540,7 +565,7 @@ class BibbyProcessor extends AudioWorkletProcessor {
     if (!this.source || this.sinceReport < sampleRate * this.settings.reportInterval) return;
     this.sinceReport = 0;
     const state = this.state;
-    state.position = this.position;
+    state.position = this.parked ?? this.position;
     // Where the sound is, measured from the frames the output is made of: a latency behind `position` while it moves
     state.heard = this.heard();
     state.speed = this.speed;
